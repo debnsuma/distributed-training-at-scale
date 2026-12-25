@@ -1,0 +1,21 @@
+# Welcome {.unnumbered}
+
+::: lede
+A large language model does not fit on one GPU, and would take years to train on one if it did. This book is about how the work is divided: what is split, what must be sent between GPUs, and what each choice costs.
+:::
+
+::: wip
+This book is a work in progress. Chapters are added and revised as they are written.
+:::
+
+## What makes this book different
+
+Every idea is connected to three things you can check for yourself.
+
+- **A diagram.** Tensors are drawn to scale, and each dimension has one colour that it keeps in every figure, equation and line of code.
+- **The code.** Next to many diagrams sits the code that implements them. Select a block in the diagram and the lines that carry it out light up.
+- **A measurement.** Every chart and every number in the text comes from running that code on real GPUs. Nothing is typed in by hand.
+
+## A companion book
+
+[Inference at Scale](https://debnsuma.github.io/inference-at-scale/) picks up where this one ends: the model is trained, and now it has to answer many people at once.

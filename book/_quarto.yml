@@ -1,0 +1,33 @@
+project:
+  type: book
+  output-dir: _book
+
+book:
+  title: "Distributed Training at Scale"
+  subtitle: "How large models are trained across many GPUs, with code you can run"
+  author: "Suman Debnath"
+  repo-url: https://github.com/debnsuma/distributed-training-at-scale
+  repo-actions: [source, issue]
+  page-navigation: true
+  chapters:
+    - index.qmd
+    - conventions.qmd
+
+format:
+  html:
+    theme: cosmo
+    css: assets/theme.css
+    include-in-header: _generated/head.html
+    include-after-body: assets/after.html
+    toc: false
+    number-sections: true
+    number-depth: 2
+    code-copy: true
+    highlight-style: github
+    html-math-method: mathjax
+    smooth-scroll: true
+    grid:
+      sidebar-width: 290px
+      body-width: 840px
+      margin-width: 200px
+      gutter-width: 2rem

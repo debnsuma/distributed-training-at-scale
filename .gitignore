@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.DS_Store
+book/_book/
+book/.quarto/
+book/_generated/
+book/_variables.yml
+/.quarto/
+book/site_libs/
