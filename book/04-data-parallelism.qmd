@@ -1,0 +1,304 @@
+# Data parallelism {#sec-data}
+
+::: lede
+The simplest way to use several GPUs is to give every one of them the whole model and a different piece of the data. Each GPU works out a gradient from its own piece, the gradients are averaged over the network, and every GPU makes the same update. This chapter builds that from nothing, proves it computes what one GPU would have computed, and measures what it buys and what it costs.
+:::
+
+## Seven GPUs doing nothing
+
+The model from @sec-memory trains on one GPU of our machine. Its weights, gradients and optimizer state come to {{< var c04.state_gb >}} GB, a batch of {{< var c04.batch >}} sequences adds its activations, and the whole thing peaks at about {{< var c04.fp32_g1.peak >}} GB on a GPU that has 80. Nothing is forcing this model off a single GPU.
+
+But the machine from @sec-cluster has {{< var c04.gpus >}} GPUs. While one trains, the other seven are switched on, drawing power, and computing nothing.
+
+That matters because training is long. A language model learns from billions of tokens, and a GPU can only push so many through the model each second. Measured on one GPU of this machine, the rate for this model is about {{< var c04.rate_g1 >}} tokens per second. At that rate, showing it 10 billion tokens takes about {{< var c04.days_g1 >}} days. Memory decides whether a model can be trained at all. **Throughput**, the number of tokens processed each second, decides whether anyone will wait for it.
+
+So the first reason to use several GPUs is not that the model is too big. It is that one GPU is too slow. The most direct way to put the others to work is **data parallelism**: copy the model onto every GPU, and split the *data* between them.
+
+## Same model, different data
+
+Suppose you want the average height of the people in a town, and you can afford to measure 800 of them. One person could measure all 800. Or eight people could each measure 100, work out their own average, and then meet and average the eight averages. The answer is the same, in an eighth of the time plus one short meeting.
+
+A training step has exactly this shape. Recall from @sec-memory that a step shows the model a batch of examples and computes a gradient: one number for each weight, saying which way that weight should move. Each example in the batch has its own opinion about that. The gradient of the batch is simply the average of those opinions, and an average can be computed in pieces.
+
+Here is the smallest example that shows it. Take a model with a single weight, a batch of eight examples, and four GPUs. The eight examples produce the gradients 1, 3, 3, 5, 5, 7, 7 and 9 for that one weight. Deal them out, two to each GPU.
+
+::: {#fig-c04-tiny}
+{{< include _generated/fig_c04_tiny.html >}}
+
+Eight examples dealt out to four GPUs. Each GPU averages its own two. The marigold bar is the only communication: it averages the four results and gives the answer to everyone.
+:::
+
+GPU 0 holds 1 and 3, whose average is 2. The other three get 4, 6 and 8 in the same way. Now the GPUs exchange those four numbers and average them: 20 divided by 4 is 5. A single GPU working through all eight examples would have added up 40 and divided by 8, which is also 5.
+
+Written out for [G]{.dG} GPUs that each hold [B]{.dB} examples, with $g_i$ for the gradient of example $i$:
+
+$$\frac{1}{\dG * \dB} \sum_{\text{all } i} g_i \;=\; \frac{1}{\dG} \sum_{\text{GPUs}} \left( \frac{1}{\dB} \sum_{i \text{ on that GPU}} g_i \right)$$
+
+The left side is the gradient of the whole batch of $\dG * \dB$ examples, as one GPU would compute it. The right side is what data parallelism computes. They are equal on one condition: every GPU must hold the same number of examples. If one GPU had six examples and another two, a plain average of their results would count each example on the second GPU three times as heavily as it should.
+
+Two more things must hold for this to be training and not just arithmetic.
+
+**Every GPU needs the complete model.** Each GPU runs a full forward and backward pass by itself, so each holds its own copy of all the weights. Such a copy is called a **replica**.
+
+**The replicas must never differ.** The formula assumes every gradient was computed with the *same* weights. So the replicas start identical, and the GPUs average their gradients *before* anyone updates. Every replica then applies the same gradient to the same weights and arrives at the same new weights. During training no weights are ever sent. Only gradients are.
+
+The averaging is done by the collective called **all-reduce**: every GPU puts in a tensor of the same shape, and every GPU gets back the same combination of all of them, here their average.
+
+::: {#fig-c04-step}
+{{< include _generated/anim_c04_step.html >}}
+
+One training step on four GPUs, with the numbers of @fig-c04-tiny. Marigold marks the gradients while they are on the network.
+:::
+
+Step through @fig-c04-step and watch for two things. First, for most of the step the GPUs are completely independent, which is why this method is so easy to get right. Second, notice what crosses the network: one full gradient from each GPU, a number for every parameter of the model, on every step. For our model each GPU hands {{< var c04.grad_gb >}} GB to the all-reduce. That is the entire cost of the method, and most of this chapter is about it.
+
+## Writing it by hand
+
+PyTorch ships data parallelism ready-made, and the end of this chapter puts it to the test. But the method is only a few lines, and writing them once removes the mystery. The scripts here are started with `torchrun`, a launcher that comes with PyTorch. The command
+
+```bash
+uv run torchrun --nproc_per_node=8 code/04-data-parallelism/02_train_step.py
+```
+
+starts eight copies of the same script as eight ordinary processes. Each is told how many processes there are and which one it is. That second number, counted from zero, is its **rank**. Rank 3 drives GPU 3 and builds its replica there, and the eight processes run the same code side by side, talking only when the code says so.
+
+Each script begins by asking which rank it is and how many there are. After that, three things have to be arranged. The first is **an identical start**: each process draws its own random weights, so rank 0 sends its weights to everyone once, before training begins. The second is **the same batch, cut the same way**: every process builds the batch from the same random seed, so all eight arrive at the same batch without sending it anywhere, and each keeps its own slice.
+
+{{< include _generated/code_c04_slice.html >}}
+
+The third is **the average**, which is the whole of the communication in data parallelism:
+
+{{< include _generated/code_c04_average.html >}}
+
+Each call hands one gradient tensor to the all-reduce and gets the average over all ranks written back into the same tensor. With those pieces, a training step is the ordinary loop from @sec-memory with one loop added.
+
+::: {#fig-c04-panel .column-page-right}
+{{< include _generated/panel_c04_step.html >}}
+
+One data-parallel training step, as run by every process. Block 3 is the only communication. The calls to `now()` read the clock between the parts, after waiting for the GPU, for the measurements that follow.
+:::
+
+Blocks 1 and 4 are what a single GPU would do anyway, and block 3 is the addition. Block 2, `dist.barrier()`, waits until every process has reached the same line. Training does not need it, because the all-reduce waits for the slowest GPU anyway. It is there so that the two clock readings around block 3 measure communication alone, and not time spent waiting for a neighbour's backward pass.
+
+## Is it really the same gradient?
+
+The claim is strong: {{< var c04.same.gpus >}} GPUs with {{< var c04.same.batch >}} sequences each should produce the gradient that one GPU would produce from all {{< var c04.same.sequences >}}. It can be checked directly. The first script lets the {{< var c04.same.gpus >}} GPUs compute and average their gradients. Then rank 0 pushes the whole batch through its own replica, alone, and compares the two results number by number, for all {{< var model.billions >}} billion parameters.
+
+{{< include _generated/out_c04_same.html >}}
+
+Read it from the top. Before the weights are shared the replicas differ, as eight random starts should. After sharing they are the same, and strictly so: the script compares a fingerprint built from every bit of every weight.
+
+The next two lines are the heart of the method. Each GPU's own gradient is different, as eight different slices of data should make it. After the all-reduce, all eight GPUs hold identical bits.
+
+Then the comparison that matters. The largest entry of the gradient is about {{< var c04.same.largest >}}, and the largest difference between the averaged gradient and the one-GPU gradient is about {{< var c04.same.difference >}}. Over the whole gradient, the two differ by roughly one part in {{< var c04.same.one_in >}}.
+
+Why not exactly zero? A 32-bit number carries about seven significant digits, and every addition rounds its result to fit. The two runs add up the same quantities in a different order, so they round differently in the last digit. That is what equal looks like in 32-bit arithmetic. The tests that come with this chapter repeat the experiment on a small model in 64-bit numbers, where the two gradients agree to better than one part in a billion, and they confirm the warning above: with slices of unequal size, the plain average is measurably wrong.
+
+The last line is the property everything rests on. After the optimizer step the weights on all {{< var c04.same.gpus >}} GPUs are again identical to the last bit, although no weight was sent anywhere.
+
+On the {{< var spark.name >}}, which has one GPU and so nobody to average with, the script says so and stops.
+
+{{< include _generated/out_c04_spark.html >}}
+
+## What eight GPUs buy
+
+Now for speed. The second script runs real training steps, with {{< var c04.batch >}} sequences of {{< var c04.tokens >}} tokens on each GPU, and times the three parts of every step. Here it is with a single process, which is plain single-GPU training and serves as the baseline.
+
+{{< include _generated/out_c04_g1.html >}}
+
+There are two blocks because the script trains twice: in ordinary 32-bit arithmetic, and in **mixed precision**, the setting from @sec-memory in which the arithmetic inside the model runs in 16-bit numbers. @sec-cluster measured 16-bit matrix multiplication at about {{< var a100.bf16_gain >}} times the speed of 32-bit. A whole training step gains less than that, but the mixed-precision step is still {{< var c04.mixed_gain_g1 >}} times shorter. Hold on to that. It is about to matter.
+
+Now the same script with eight processes.
+
+{{< include _generated/out_c04_g8.html >}}
+
+The first thing to notice is what did *not* happen: the step did not get shorter. Each GPU still does a forward and a backward pass over {{< var c04.batch >}} sequences, as before. What changed is how much data a step covers: {{< var c04.gpus >}} times as many tokens in about the same time. So the number to read is tokens per second, and the fair definition of **speed-up** is the throughput of [G]{.dG} GPUs divided by the throughput of one. Measuring this way, with the work growing in step with the number of GPUs, is called **weak scaling**. The alternative, **strong scaling**, keeps the whole batch fixed and gives each GPU a smaller slice of it. That is a harder test, and this chapter comes back to it when it looks at the batch.
+
+| GPUs | 32-bit, tokens per second | Speed-up | Mixed precision, tokens per second | Speed-up |
+|---:|---:|---:|---:|---:|
+| 1 | {{< var c04.fp32_g1.tokens_per_s >}} | {{< var c04.fp32_g1.speedup >}} | {{< var c04.mixed_g1.tokens_per_s >}} | {{< var c04.mixed_g1.speedup >}} |
+| 2 | {{< var c04.fp32_g2.tokens_per_s >}} | {{< var c04.fp32_g2.speedup >}} | {{< var c04.mixed_g2.tokens_per_s >}} | {{< var c04.mixed_g2.speedup >}} |
+| 4 | {{< var c04.fp32_g4.tokens_per_s >}} | {{< var c04.fp32_g4.speedup >}} | {{< var c04.mixed_g4.tokens_per_s >}} | {{< var c04.mixed_g4.speedup >}} |
+| 8 | {{< var c04.fp32_g8.tokens_per_s >}} | {{< var c04.fp32_g8.speedup >}} | {{< var c04.mixed_g8.tokens_per_s >}} | {{< var c04.mixed_g8.speedup >}} |
+
+::: {#fig-c04-speedup}
+{{< include _generated/fig_c04_speedup.html >}}
+
+Measured speed-up on the {{< var a100.name >}}. The dashed line is what the GPUs would give if communication were free.
+:::
+
+In 32-bit arithmetic the result is close to the best one could ask for: {{< var c04.fp32_g8.speedup >}} times the throughput on {{< var c04.gpus >}} GPUs. In mixed precision, the setting people actually train with, it is {{< var c04.mixed_g8.speedup >}}. Mixed precision on eight GPUs is still by far the fastest configuration in the table. It simply gets less out of each added GPU.
+
+## Why the speed-up is below the number of GPUs
+
+The script timed three parts of each step, and @fig-c04-share draws every run as one bar split into those parts.
+
+::: {#fig-c04-share}
+{{< include _generated/fig_c04_share.html >}}
+
+Where the time of a step goes. Every bar is one whole step. The marigold part is the all-reduce, the only part that exists because there is more than one GPU.
+:::
+
+Look first at the white part, the forward and backward pass. In mixed precision it takes {{< var c04.mixed_g1.compute >}} ms on one GPU and {{< var c04.mixed_g8.compute >}} ms when all {{< var c04.gpus >}} are working at once: the GPUs do not slow each other down. The grey part, the optimizer, is just as steady. So the whole shortfall is the marigold part. On {{< var c04.gpus >}} GPUs the all-reduce takes {{< var c04.mixed_g8.all_reduce >}} ms out of every mixed-precision step, and about the same, {{< var c04.fp32_g8.all_reduce >}} ms, in 32-bit, because the gradients are 32-bit numbers in both settings and the same bytes cross the network.
+
+That one observation explains both curves. A mixed-precision step lasts {{< var c04.mixed_g1.step >}} ms on one GPU and {{< var c04.mixed_g8.step >}} ms on eight. Eight GPUs do eight times the work in each step, but each step is longer, so the speed-up is 8 * {{< var c04.mixed_g1.step >}} / {{< var c04.mixed_g8.step >}}, which is {{< var c04.mixed_g8.speedup >}}. In 32-bit the same few dozen milliseconds are added to a step of {{< var c04.fp32_g1.step >}} ms, where they hardly register. It is the old rule about any job with a part that cannot be shared out: however many workers are added, that part stays, and it sets the ceiling.
+
+**Can the cost of the all-reduce be predicted?** @sec-cluster measured the links at about {{< var a100.gpu_to_gpu >}} GB per second, so it is worth trying. A common way to carry out an all-reduce is to arrange the GPUs in a ring and pass the data round it twice: once to add everything up, once to hand the result to everyone. Each GPU then sends just under twice the size of the gradient, however many GPUs there are:
+
+$$\text{bytes sent by each GPU} = 2 * \frac{\dG - 1}{\dG} * \text{size of the gradient}$$
+
+| GPUs | Sent by each GPU | Predicted from the link speed | Measured |
+|---:|---:|---:|---:|
+| 2 | {{< var c04.ring.g2.sent_gb >}} GB | {{< var c04.ring.g2.predicted_ms >}} ms | {{< var c04.ring.g2.measured_ms >}} ms |
+| 4 | {{< var c04.ring.g4.sent_gb >}} GB | {{< var c04.ring.g4.predicted_ms >}} ms | {{< var c04.ring.g4.measured_ms >}} ms |
+| 8 | {{< var c04.ring.g8.sent_gb >}} GB | {{< var c04.ring.g8.predicted_ms >}} ms | {{< var c04.ring.g8.measured_ms >}} ms |
+
+The prediction gets the shape right and the size wrong. The measured time grows the way the formula says, quickly at first and then flattening, because the bytes sent can never exceed twice the gradient. But at every size the real all-reduce takes close to twice as long as the link speed suggests. @sec-cluster timed the simplest possible transfer, one GPU copying a block to one idle neighbour. An all-reduce is busier: every GPU sends and receives at once, and each piece of data has to be added to what is already there before it is passed on. The link speed is a speed limit, and an all-reduce on this machine reaches roughly half of it.
+
+**Why does the faster setting scale worse?** This is where the exchange rate from @sec-cluster earns its keep. What {{< var c04.ring.g8.measured_ms >}} ms of waiting is *worth* depends on how much the GPU could have computed in it. In 16-bit arithmetic a GPU of this machine performs {{< var a100.bf16 >}} trillion operations a second, so the wait is about {{< var c04.ring.tflop >}} trillion operations not done. In 32-bit, at {{< var a100.fp32 >}} trillion a second, the same wait gives up only about {{< var c04.ring.tflop_fp32 >}} trillion. The network did not get slower when mixed precision was switched on. The computing got faster, so every millisecond of waiting became more expensive. That is why the all-reduce is {{< var c04.fp32_g8.share >}} percent of a 32-bit step and {{< var c04.mixed_g8.share >}} percent of a mixed-precision one.
+
+The pattern is general. Anything that speeds up the computing on each GPU leaves the communication untouched and so makes it a larger share of the step. Unless the links improve as much as the GPUs do, scaling gets harder, not easier.
+
+## How much data to give each GPU
+
+One setting changes the balance without touching the hardware: the number of sequences on each GPU, [B]{.dB}. The gradients are the size of the model whatever the batch. A larger batch therefore means more computing in each step and the same communication, spread over more tokens. The fourth script measures this on {{< var c04.gpus >}} GPUs in mixed precision.
+
+{{< include _generated/out_c04_batch.html >}}
+
+::: {#fig-c04-batch}
+{{< include _generated/fig_c04_batch.html >}}
+
+Throughput of {{< var c04.gpus >}} GPUs against the number of sequences on each, measured on the {{< var a100.name >}} in mixed precision.
+:::
+
+Look at the all-reduce first: it does not move from one line to the next. Then look at its share of the step. With {{< var c04.bsz.smallest >}} sequence on each GPU, the all-reduce is {{< var c04.bsz.b1.share >}} percent of the step. With {{< var c04.bsz.largest >}} sequences it is down to {{< var c04.bsz.b8.share >}} percent. Throughput follows: from {{< var c04.bsz.b1.tokens_per_s >}} tokens per second to {{< var c04.bsz.b8.tokens_per_s >}}, {{< var c04.bsz.gain >}} times as much from the same eight GPUs.
+
+The price is the last number on each line, and it is the one @sec-memory taught us to expect. Activations grow with the batch, so memory on each GPU climbs from {{< var c04.bsz.b1.peak >}} GB to {{< var c04.bsz.b8.peak >}} GB. The first two lines show the same peak, which looks odd until one remembers that a step has two high points: one at the start of the backward pass, set by the activations, and one inside the optimizer step, set by the size of the model. With a very small batch the second is the higher, and no batch can go below it.
+
+So the batch on each GPU is a dial with a clear direction: turn it up until the memory of one GPU runs out. The usual practice is to give every GPU the largest batch that fits comfortably. When the training recipe calls for a larger batch than that, each GPU can run several small batches one after another and add up their gradients before the all-reduce, so that communication is paid once for all of them. That is **gradient accumulation**, and it buys memory with time.
+
+The first line of the output is also what strong scaling looks like. Keeping the whole batch fixed while adding GPUs means a smaller [B]{.dB} on each, less computing between one all-reduce and the next, and a larger share of every step spent talking.
+
+## A larger batch wants a larger learning rate
+
+There is a consequence of all this that has nothing to do with speed. With [G]{.dG} GPUs every update is computed from $\dG * \dB$ sequences, so the same amount of data now produces [G]{.dG} times fewer updates. Each update is better informed, being an average over more examples. But the **learning rate**, the number that says how far the weights move in one update, has not changed. Over the same data the model takes an eighth as many steps of the same length, and learns less.
+
+The usual remedy is the **linear scaling rule**: when the batch grows by some factor, multiply the learning rate by the same factor. The reasoning is that eight small steps in nearly the same direction add up to about one step eight times as long. It comes with a caution. At the very start of training the direction changes quickly, and a step eight times as long can overshoot. So the large rate is usually approached gradually, from near zero, over the first steps. That is called **warm-up**.
+
+This can be tried on a small scale. The last script trains a small model on a rule it can actually learn, where each token decides the next, and every run sees the same {{< var c04.lr.tokens >}} tokens. On one GPU, with {{< var c04.lr.batch >}} sequences in every update:
+
+{{< include _generated/out_c04_lr_g1.html >}}
+
+And on {{< var c04.gpus >}} GPUs, with {{< var c04.lr.big_batch >}} sequences in every update, three times over:
+
+{{< include _generated/out_c04_lr_g8.html >}}
+
+::: {#fig-c04-lr}
+{{< include _generated/fig_c04_lr.html >}}
+
+Loss on unseen data before training, and after {{< var c04.lr.tokens >}} tokens of training on one GPU and in three ways on {{< var c04.gpus >}} GPUs.
+:::
+
+One GPU makes {{< var c04.lr.steps_g1 >}} updates and brings the loss from about {{< var c04.lr.start >}} down to {{< var c04.lr.loss_g1 >}}. Eight GPUs at the same learning rate process the same data in an eighth of the updates and finish at {{< var c04.lr.loss_same >}}: all that hardware, and the model has barely moved. With the rate multiplied by {{< var c04.gpus >}} the loss ends at {{< var c04.lr.loss_scaled >}}, and with a warm-up before the full rate at {{< var c04.lr.loss_warm >}}. On a model this small and a rule this easy the large rate does no harm from the first step, so the warm-up only costs a few cautious updates. On large models it is what keeps the first steps from throwing the weights somewhere useless.
+
+Treat the rule as a starting point to tune, not a law. It holds over a moderate range of batch sizes and fails for very large ones, which is why optimizers such as LARS and LAMB exist: they set the step separately for each layer so that very large batches stay stable.
+
+## Sending gradients while the backward pass is still running
+
+@sec-cluster ended with a remark that can now be tested: communication costs nothing if the GPU has something useful to compute while the data is in flight. In the step as written so far it has nothing. The backward pass finishes, and then every GPU waits while the gradients go round.
+
+But the backward pass works from the last layer back to the first, so the gradient of the last layer is complete while most of the backward pass is still ahead. It can be on the network while the GPU carries on with the earlier layers.
+
+::: {#fig-c04-timeline}
+{{< include _generated/fig_c04_timeline.html >}}
+
+One step on a model of three layers. Above, all the gradients are sent after the backward pass. Below, each layer's gradient, marked g, leaves as soon as the backward pass has finished that layer.
+:::
+
+In code this takes a **hook**: a function that PyTorch promises to call at a particular moment, here the moment the gradient of one tensor has been completed. The function starts an all-reduce for that tensor and returns at once, without waiting for the result, so the backward pass goes straight on.
+
+{{< include _generated/code_c04_tensor.html >}}
+
+The loop at the end is essential. Before the optimizer may touch a weight, the average for that weight must have arrived, so the step waits for any all-reduce still in flight.
+
+Our model has about 150 large weight tensors, so one message for each is reasonable. Many models have thousands of small ones, and every all-reduce carries a fixed overhead however little it sends. The standard remedy is to collect gradients into larger **buckets** and send each bucket as one message. The next variant uses one bucket for each layer. Its price is visible in the code: the gradients are copied into the bucket before sending, and copied back afterwards.
+
+{{< include _generated/code_c04_layer.html >}}
+
+PyTorch's own data parallelism, `DistributedDataParallel`, usually shortened to DDP, is this bucketed design with more engineering behind it. It wraps a model, and from then on an ordinary `loss.backward()` sends the gradients bucket by bucket during the backward pass. The script times it twice: with its default settings, and with `gradient_as_bucket_view=True`, which keeps the gradients inside the buckets from the start and so avoids the copies.
+
+The third script runs all of these on the same model from the same starting weights, plus one variant that is deliberately wrong: no communication at all.
+
+{{< include _generated/out_c04_overlap.html >}}
+
+::: {#fig-c04-overlap}
+{{< include _generated/fig_c04_overlap.html >}}
+
+Time of one mixed-precision step on {{< var c04.gpus >}} GPUs for each way of synchronising the gradients. The first bar is the floor: no sharing at all, which is not valid training.
+:::
+
+Start with the first line. Without communication a step takes {{< var c04.overlap.none.step >}} ms, and the replicas are no longer identical. Each GPU has wandered off after its own slice of the data, and what is being trained is eight different models. That line is also the floor: nothing that keeps the replicas identical can be faster.
+
+Waiting for the end of the backward pass costs {{< var c04.overlap.end.added >}} ms above that floor. Sending each tensor the moment it is ready costs {{< var c04.overlap.tensor.added >}} ms. The same bytes cross the same links, and {{< var c04.overlap.tensor.hidden >}} percent of their cost has disappeared behind computing that had to happen anyway. The step is {{< var c04.overlap.tensor.saved >}} percent shorter, for a dozen lines of code.
+
+Why is the cost not hidden completely? For two reasons. The first is the tail: the backward pass reaches the first layer last, so the final gradients become ready just as the computing runs out, with nothing left to hide them behind. The second is particular to a single machine. Here the all-reduce is carried out by the GPUs themselves: the chips that are busy with the backward pass also have to read, add and write the gradients in transit. The two jobs compete for the same hardware. Between separate machines, where the bytes travel through network cards that do nothing else, there can be more to gain.
+
+The bucketed variants land close by: {{< var c04.overlap.layer.added >}} ms above the floor for one bucket per layer, {{< var c04.overlap.ddp.added >}} ms for DDP with its defaults, and {{< var c04.overlap.ddp_view.added >}} ms for DDP without the copies. On this model, with its few large tensors, buckets have little overhead to save, and copying gradients in and out of them is extra work. The fastest valid version in this run was "{{< var c04.overlap.best >}}", but the four differ by a few percent of a step, little enough to change places from one run to the next. The gap between all of them and waiting is the part to remember. In practice one uses DDP, and now knows what it is doing.
+
+## What a real training script adds
+
+The scripts in this chapter use random tokens and a model with no surprises. A real job meets a few more things, and each follows from what the chapter has shown.
+
+- **Different data on every GPU, reshuffled every pass.** The slicing is done by a sampler that deals out the indices of the dataset by rank. It must be given the number of the current pass over the data as a seed, or every pass repeats the same order.
+- **Equal slices, to the last batch.** The final batch of a dataset rarely divides evenly. It is dropped or padded, because unequal slices make the plain average wrong, and a rank that runs out of data early stops calling the all-reduce while the others wait for it for ever.
+- **Every rank must send the same tensors.** If a branch of the model is skipped on one rank, its weights get no gradient there, and the all-reduce for them never completes. This is the classic cause of a data-parallel job that hangs. DDP can be told to look for such weights with `find_unused_parameters=True`.
+- **Only gradients are averaged.** Anything else a model updates during the forward pass stays local. The running statistics of batch normalisation are the usual example: each replica computes them from its own slice. `SyncBatchNorm` exists to compute them over the whole batch.
+- **One rank writes the checkpoint.** The replicas are identical, so saving from rank 0 is enough. Eight processes writing the same file is at best a waste.
+- **`DataParallel` is not this.** PyTorch has an older class of that name which runs in a single process and copies the model from one GPU to the others on every step. It is slower and is kept only for old code. `DistributedDataParallel` is the one to use.
+
+## What data parallelism does not do
+
+Everything so far has been about time. Go back now to memory, and to the peak that the scaling runs printed.
+
+::: {#fig-c04-memory}
+{{< include _generated/fig_c04_memory.html >}}
+
+Each box is one 80 GB GPU, filled to the highest point its memory reached during 32-bit training with 1, 2, 4 and 8 GPUs. Adding GPUs changes nothing inside any of them.
+:::
+
+One GPU training alone peaks at {{< var c04.fp32_g1.peak >}} GB. With eight GPUs, each of them peaks at {{< var c04.fp32_g8.peak >}} GB. This is not a tuning problem. It is the definition of the method: every GPU holds a complete replica, so every GPU pays the full sixteen bytes per parameter from @sec-memory, {{< var c04.state_gb >}} GB for this model, plus the activations of its own slice.
+
+The machine has 640 GB of GPU memory, and data parallelism uses it as eight separate rooms of 80 GB, each furnished identically.
+
+This sets a hard limit on what the method can train. Recall the table that closed @sec-memory: a model of 8 billion parameters needs {{< var models.m1.train >}} GB for its training state alone. That does not fit on one 80 GB GPU, and data parallelism requires it to fit on *each* one. Eight GPUs, or eight hundred, make no difference. Data parallelism makes training faster. It does nothing to make a larger model possible.
+
+The way past that limit is already visible in the redundancy. If the replicas are identical anyway, there is no need for every GPU to store all of the optimizer state, or all of the gradients, or even all of the weights. The state can be cut into [G]{.dG} pieces, called **shards**, with each GPU keeping one piece and fetching the others over the network when they are needed. That is **sharding**. It turns the dial this chapter has been turning, only further: much less memory on each GPU, paid for with more communication on every step.
+
+## Check yourself
+
+Decide on an answer before opening each one.
+
+::: {.callout-note collapse="true" title="Eight GPUs each compute a gradient from their own slice. Why is the average of the eight the gradient of the whole batch?"}
+The gradient of a batch is the average of the gradients of its examples, and an average can be taken in pieces as long as the pieces are the same size. Averaging within each GPU and then across the GPUs counts every example exactly once, with the same weight.
+:::
+
+::: {.callout-note collapse="true" title="No weights are sent during training. How do the replicas stay identical?"}
+They start identical, and the gradients are averaged before anyone updates. Every optimizer then applies the same gradient to the same weights and reaches the same result, bit for bit. Skip the all-reduce and the replicas drift apart.
+:::
+
+::: {.callout-note collapse="true" title="Switching on mixed precision made every step much faster and the speed-up on eight GPUs worse. Why?"}
+The gradients stay 32-bit, so the all-reduce moves the same bytes in the same time. The computing around it shrank, so that fixed time became a larger share of the step.
+:::
+
+::: {.callout-note collapse="true" title="Find the flaw: a model that needs 120 GB to train will fit on two 80 GB GPUs with data parallelism."}
+Data parallelism puts a complete copy of the training state on every GPU, so each GPU would need all 120 GB. Adding GPUs adds throughput, never room. Fitting a larger model needs a method that splits the state itself.
+:::
+
+## What to remember
+
+- Data parallelism gives every GPU a full replica of the model and a different, equally sized slice of the batch. An all-reduce averages the gradients, so every replica makes the same update and stays identical. The average is the gradient a single GPU would compute from the whole batch of $\dG * \dB$ examples, up to rounding in the last digit.
+- The cost is one all-reduce of the full gradient on every step. Its size depends on the model, not on the batch, and it grows very little with the number of GPUs.
+- The speed-up falls short of the number of GPUs by the share of the step spent in that all-reduce. A larger batch on each GPU shrinks the share and costs activation memory. Faster computing enlarges it.
+- A batch [G]{.dG} times larger gives [G]{.dG} times fewer updates for the same data, so the learning rate is usually raised in proportion, with a warm-up.
+- Sending gradients as the backward pass produces them hides part of the cost behind computing. `DistributedDataParallel` does this for you.
+- Memory on each GPU is not reduced at all: every GPU still pays 16 bytes per parameter. A model that does not fit on one GPU needs sharding.
