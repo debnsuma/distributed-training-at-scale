@@ -28,6 +28,7 @@ book:
     - 10-expert-parallelism.qmd
     - 11-trading-time-for-memory.qmd
     - 12-combining-parallelism.qmd
+    - 13-checkpoints-and-failures.qmd
 
 format:
   html:

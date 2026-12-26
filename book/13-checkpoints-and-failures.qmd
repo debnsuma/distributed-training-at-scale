@@ -1,0 +1,327 @@
+# Checkpoints, failures and hangs {#sec-checkpoints}
+
+::: lede
+A training run on many GPUs lasts longer than the hardware stays healthy. Sooner or later a process dies, and unless the run has been writing its state to disk, everything it learned dies with it. This chapter works out what that state is, measures what it costs to save, kills a job on eight GPUs to prove it comes back exactly, and then looks at the worse failure: the job that does not die, and simply stops.
+:::
+
+## A run that outlives its hardware
+
+Think of writing a long document on a computer that might lose power at any moment. Nobody would work for a week without saving. The practical questions are what exactly has to be saved so that you can carry on mid-sentence, how long saving takes, because while you save you are not writing, and how often to save, given how often the power really fails.
+
+A training job faces the same three questions, with one difference that makes them urgent. A job on one GPU fails when that GPU fails. A job on eight GPUs fails when *any one* of the eight fails, because the other seven cannot continue without it, as the second half of this chapter demonstrates. Adding GPUs makes a job faster and, in exactly the same proportion, more fragile.
+
+A saved copy of a run's state, written to disk so that the run can be continued from it, is called a **checkpoint**. The first half of this chapter is about checkpoints: their contents, their cost, and how often to write them. The second half is about the moment of failure itself, and it holds a surprise. When one process of a distributed job dies, the usual result is not a crash with a clear error. It is a job in which every other process waits, silently, for a message that will never arrive.
+
+## What a run has to remember
+
+To know what a checkpoint must hold, look at what one training step reads. Here is the training loop used throughout this chapter. It trains a small language model, and each line that needs something left over from earlier steps says so in its comment.
+
+{{< include _generated/code_c13_train.html >}}
+
+There are five such things, and it is worth being precise about each.
+
+- **The weights.** This is the obvious one. The weights are what the model has learned.
+- **The optimizer state.** @sec-memory showed that the Adam optimizer keeps two running averages for every weight, one of recent gradients and one of their squares, and uses them to decide the size and direction of each update. Those averages took thousands of steps to build. Without them the optimizer starts again from nothing.
+- **The step counter.** The size of each update is scaled by the **learning rate**, and the learning rate is not constant. It follows a **schedule**: small for the first few steps while the optimizer's averages settle, a period called **warm-up**, then large, then slowly falling. The schedule is a function of the step number, so a run that forgets its step number forgets where it is on the schedule.
+- **The data position.** The run goes through its data in a shuffled order, and reshuffles for every pass. To continue, it must know the order of the current pass, how far into it it has got, and the state of the generator that will produce the next shuffle.
+- **The random generators.** This model uses **dropout**, which switches off a random selection of values in every step so that the model does not come to lean on any one of them. The selection comes from a random number generator. A generator is a machine with an internal state: each number it produces moves the state forward. To draw the same numbers after a restart as the run would have drawn without one, the state has to be saved too.
+
+One thing is conspicuously absent. Gradients take four of the sixteen bytes that training holds for each parameter, and they are not saved, because every step computes them afresh and clears them at its end. A checkpoint taken between two steps has no use for them.
+
+::: {#fig-c13-contents}
+{{< include _generated/fig_c13_contents.html >}}
+
+What a checkpoint holds. For each of the [P]{.dP} parameters it stores the weight and Adam's two averages, three of the four things training keeps. The rest is tiny, but one part of it exists once for every rank.
+:::
+
+@fig-c13-contents shows the two scales involved. The weights and the optimizer state cost 12 bytes for every parameter, which for a large model is hundreds of gigabytes. The other three items together are a few kilobytes, and it is tempting to treat them as details. The experiment below shows otherwise.
+
+The figure also marks the one item that is different on every process. In this book a **rank** is one of the processes of a distributed job, each driving one GPU, and the job has [G]{.dG} of them. When all ranks hold the same copy of the model, the weights, the optimizer state, the step and the data position are identical everywhere, and one rank can save them for all. The random generators are not identical. Each rank is seeded differently, so that the [G]{.dG} ranks do not all make the same random choices, and so each has a generator state of its own to save.
+
+In code, the whole checkpoint is one dictionary:
+
+{{< include _generated/code_c13_snapshot.html >}}
+
+## Leave a part out and watch the run drift
+
+The first script tests the claim that all five parts are needed. It trains for {{< var c13.steps >}} steps without stopping and records the loss, the measure of the model's error, at every step. That is the reference. Then it plays the part of a job that failed half way: it takes the checkpoint written after step {{< var c13.stop >}}, builds a new run from nothing the way a freshly started process would, restores some of the checkpoint into it, and trains the remaining {{< var c13.after >}} steps. It does this five times, restoring one more part each time, and compares every loss with the reference.
+
+The comparison is not "close to". It asks whether the two numbers are equal in every bit.
+
+{{< include _generated/out_c13_parts.html >}}
+
+Leave the first two lines aside for a moment and read the five attempts.
+
+**Weights only.** This is what many people think a checkpoint is. Not one of the {{< var c13.after >}} losses matches, and the largest difference is {{< var c13.gap.p1 >}}, at a point where the loss itself is between {{< var c13.loss_stop >}} and {{< var c13.loss_end >}}. The model has not forgotten what it learned, but the run that continues is a different and worse run.
+
+**Adding the optimizer state** helps less than one would expect: the largest gap is still {{< var c13.gap.p2 >}}. The reason is the missing step counter. The restarted run believes it is at step 0, so it goes through warm-up again and takes tiny steps while the reference is taking full-sized ones.
+
+::: {#fig-c13-drift}
+{{< include _generated/fig_c13_drift.html >}}
+
+The loss after step {{< var c13.stop >}}, for the run that was never interrupted and for a restart that restored the weights and the optimizer but not the step counter. Both start from the same weights.
+:::
+
+@fig-c13-drift shows what that looks like. The two runs begin at the same point, because they have the same weights. Then the restarted one falls behind, and at step {{< var c13.steps >}} it is at a loss of {{< var c13.loss_end_nostep >}} where the reference has reached {{< var c13.loss_end >}}. Nothing reports an error. The run is just slower than it should be.
+
+**Adding the step counter** brings the largest gap down to {{< var c13.gap.p3 >}}. Now the run is doing the right kind of step, on the wrong data: it has started its pass through the data again from the beginning. **Adding the data position** brings the gap to {{< var c13.gap.p4 >}}. At this point the run sees the right batches with the right learning rate, and differs only in which values dropout switches off.
+
+::: {#fig-c13-gap}
+{{< include _generated/fig_c13_gap.html >}}
+
+The largest difference between the loss of the restarted run and the loss of the uninterrupted run, as more of the checkpoint is restored. Only the last bar is exactly zero.
+:::
+
+**Adding the random generators** makes the difference zero. Not small: zero. All {{< var c13.equal.p5 >}} losses are equal to the last bit, and so is every weight at the end.
+
+A gap of {{< var c13.gap.p4 >}} looks harmless, and for the quality of the final model it probably is. So why insist on the last step? Because "exactly equal" is a test and "roughly equal" is not. If a restart must reproduce the run bit for bit, a single different bit proves that some state was forgotten, and a short test catches the mistake on the day it is made. If a restart only has to be close, a forgotten schedule and a harmless change in dropout look alike, and the mistake surfaces months later as a model that is slightly worse than it should be.
+
+Now the first two lines of the output. Exact resumption is only possible if the program repeats itself in the first place: the same code, started twice from the same seed, must produce the same numbers. On a GPU that is not automatic. Some operations add up many numbers in whatever order the hardware finishes them, and since rounding depends on the order, two runs can differ in the last bit and drift apart from there. So the script first runs all {{< var c13.steps >}} steps twice. With default settings {{< var c13.by_default >}} of the {{< var c13.steps >}} losses were equal. After `torch.use_deterministic_algorithms(True)`, which tells PyTorch to use only the repeatable version of every operation, {{< var c13.when_asked >}} were. This small model on this machine repeats itself either way, but that depends on the operations a model happens to use. The setting is the insurance, and the two-run check shows whether it is needed.
+
+Two things break exactness that no checkpoint can repair. A different number of GPUs changes which rank sees which examples and the order in which gradients are added, so the run continues correctly but not identically. And different hardware or software may round differently.
+
+## Saving without ever holding half a checkpoint
+
+A crash can happen *while a checkpoint is being written*. If the new checkpoint is written over the old one, a crash in the middle leaves a file that is half new and half missing, and the previous good checkpoint has just been destroyed by the attempt to replace it.
+
+The remedy has two parts.
+
+::: {#fig-c13-save .column-page-right}
+{{< include _generated/panel_c13_save.html >}}
+
+Writing a checkpoint in four steps. At every moment the final name refers to a complete file.
+:::
+
+**Write beside, then rename.** The new checkpoint is written under a temporary name. Only when it is complete is it given the real name, and renaming a file is a single indivisible step for the operating system: at any instant the name refers either to the whole old file or to the whole new one.
+
+**Wait for the disk.** When a program writes to a file, the operating system normally copies the data into its own memory and reports success at once. The data reaches the disk some time later. That is good for speed and fatal for checkpoints, because a machine that loses power in between has lost a file the program believed it had saved. The call that waits until the data is physically stored is `fsync`, and the function above uses it twice: once for the file, and once for the folder, since the rename is itself a change that has to reach the disk.
+
+When a checkpoint is several files, one for each rank, the same idea applies to a folder. All ranks write into a folder whose name ends in `.tmp`. When every rank has confirmed that its file is on disk, one rank renames the folder. A restart looks only for folders without `.tmp`, so a checkpoint that was interrupted half way is invisible to it.
+
+## How long a save takes
+
+A save is not free, and while it happens the GPUs do nothing. The second script measures it for four models of increasing size. For each, it times the three stages of a save separately, and then the two stages of a load.
+
+{{< include _generated/code_c13_measure.html >}}
+
+Before the load, the script asks the operating system to drop its own copy of the file, so that the read really comes from the disk as it would after a restart.
+
+{{< include _generated/out_c13_save.html >}}
+
+::: {#fig-c13-save-time}
+{{< include _generated/fig_c13_save_time.html >}}
+
+Seconds to save and to load a checkpoint, for four model sizes, measured on the {{< var a100.name >}}.
+:::
+
+Start with the size of the files. Each one is {{< var c13.save.bytes_per >}} bytes for every parameter, as the count in @fig-c13-contents says it should be: the weight and Adam's two averages, four bytes each. A checkpoint is three times the size of the model's weights.
+
+Then the time. The largest checkpoint is {{< var c13.save.size_ratio >}} times the size of the smallest and takes {{< var c13.save.time_ratio >}} times as long to save, {{< var c13.save.big_s >}} seconds against {{< var c13.save.small_s >}}. A checkpoint is a quantity of bytes to be moved, and the time is that quantity divided by a rate. For the largest model the rate was {{< var c13.save.rate >}} GB per second when saving and {{< var c13.save.load_rate >}} when loading.
+
+Set that rate beside what @sec-cluster measured on the same machine. Data moves between two GPUs at about {{< var a100.gpu_to_gpu >}} GB per second, and between a GPU and the host at about {{< var a100.gpu_to_host >}}. A checkpoint leaves those fast paths altogether, and comes out about {{< var c13.save.link_ratio >}} times slower than the link between GPUs. This is the reason state is saved every so often and not after every step.
+
+Now scale it up. A model of 70 billion parameters has a checkpoint of 12 bytes * 70 billion, which is {{< var c13.save.b70_gb >}} GB. At the rate measured here, one process would need about {{< var c13.save.b70_min >}} minutes to save it, with every GPU of the job idle. That is an extrapolation, not a measurement, but it shows why the way a checkpoint is written matters at scale.
+
+::: {#fig-c13-save-parts}
+{{< include _generated/fig_c13_save_parts.html >}}
+
+The stages of saving and loading the largest of the four checkpoints, {{< var c13.save.big_gb >}} GB.
+:::
+
+@fig-c13-save-parts splits the largest save and the largest load into their stages. Of the {{< var c13.save.big_s >}} seconds of the save, {{< var c13.save.to_host >}} went on copying the state to host memory, {{< var c13.save.write >}} on writing the file, and {{< var c13.save.disk >}} on waiting for the disk. Three things are worth noticing.
+
+The slowest stage is {{< var c13.save.slowest >}}. In the write, one processor core turns the tensors into the bytes of a file and hands them to the operating system. The stage that actually involves the disk, the wait, is shorter. So the limit on this machine is less the disk than the single process feeding it, and the next section puts that reading to the test.
+
+The wait for the disk is the stage a careless save leaves out. A program that skipped it would announce the checkpoint {{< var c13.save.disk >}} seconds before the checkpoint existed.
+
+Loading is nearly all reading: {{< var c13.save.read >}} of its {{< var c13.save.big_load_s >}} seconds. Putting the state back on the GPU takes {{< var c13.save.to_gpu >}} seconds, a small part of the whole.
+
+## One writer or every rank
+
+So far one process has written one file. With [G]{.dG} ranks there is a choice, and which way it goes depends on how the state is spread over them.
+
+In plain data parallelism every rank holds an identical copy of the model, and there is nothing to choose: one rank writes the shared state while the others wait, and each adds the few kilobytes that are its own.
+
+The methods that shard a model's state change the picture. With the optimizer state or the parameters themselves split across the ranks, as in ZeRO and FSDP, each rank holds only one part in [G]{.dG} of the state and no rank holds all of it. Now there are two ways to save.
+
+- **One writer.** Every rank sends its share to rank 0, which assembles the whole and writes one file. This gives one ordinary file, and it requires one GPU to hold, for a moment, everything that sharding was meant to keep off any single GPU.
+- **Every rank writes.** Each rank writes its own share to its own file, all at the same time. Nothing is sent between GPUs, and no rank holds more than its share.
+
+The third script holds {{< var c13.shards.gb >}} GB of state, split evenly over the ranks, and saves it both ways.
+
+{{< include _generated/code_c13_shards.html >}}
+
+{{< include _generated/out_c13_shards_g8.html >}}
+
+::: {#fig-c13-shards}
+{{< include _generated/fig_c13_shards.html >}}
+
+Seconds to save {{< var c13.shards.gb >}} GB of state that is split over 1, 2, 4 and 8 ranks, with one writer and with every rank writing its own share.
+:::
+
+With one writer, the number of ranks makes little difference: {{< var c13.shards.one_g1 >}} seconds with one rank and {{< var c13.shards.one_g8 >}} with eight. The same bytes go through the same single process either way. The gathering, which is the only part that uses the links between GPUs, took {{< var c13.shards.gather_g8 >}} seconds with eight ranks, {{< var c13.shards.gather_pct >}}% of the total. For once communication is the cheap part.
+
+With every rank writing its own share, the time falls as ranks are added: {{< var c13.shards.many_g1 >}} seconds, then {{< var c13.shards.many_g2 >}}, {{< var c13.shards.many_g4 >}} and {{< var c13.shards.many_g8 >}}. With eight ranks it is {{< var c13.shards.gain_g8 >}} times faster than one writer. That fits the reading of the previous section, that a single writing process was the limit: here eight of them work at once. The gain stays short of eight because the writers still share one disk and one operating system.
+
+Sharded writing has a price of its own. The checkpoint is now a set of files, usable only if every one of them is complete, which is what the folder with its `.tmp` name is for. And it is tied to the number of ranks that wrote it: a job restarted on a different number of GPUs has to read all the shards and divide the state again.
+
+On a machine with a single GPU the same command has nothing to split, and says so:
+
+{{< include _generated/out_c13_shards_spark.html >}}
+
+## How often to save
+
+Now the third question. Every checkpoint costs time, so saving too often wastes the run on saving. Every failure throws away the work done since the last checkpoint, so saving too seldom wastes the run on repeating itself. Somewhere between the two is an interval that wastes least.
+
+Suppose a save takes 1 minute and the job fails, on average, once every 200 minutes. If it saves every 10 minutes, saving costs 1 minute in every 10, which is 10% of the run. A failure arrives on average half way between two saves, so it destroys about 5 minutes of work once per 200 minutes: 2.5%. Together 12.5%. Saving every 40 minutes costs 2.5% in saving and 10% in lost work, again 12.5%, for the opposite reason. At every 20 minutes the two costs are 5% and 5%, and the total of 10% is the lowest of the three. The best interval is where the two costs are equal.
+
+In general, write $C$ for the time one save takes, $M$ for the average time between failures of the job, and $T$ for the time spent training between two saves. The fraction of the run lost is
+
+$$\text{lost} = \frac{C}{T} + \frac{T}{2 * M}$$
+
+and the two terms are equal, and their sum smallest, when
+
+$$T = \sqrt{2 * C * M}$$
+
+In the example that is the square root of $2 * 1 * 200$, which is 20 minutes. The square root carries a practical lesson: if failures become four times as frequent, the best interval only halves.
+
+The remaining ingredient is $M$, and here the number of GPUs enters. If one GPU, together with everything it depends on, interrupts a job once in $M_1$ hours, then a job that needs [G]{.dG} of them all working is interrupted [G]{.dG} times as often:
+
+$$M = \frac{M_1}{\dG}$$
+
+The fourth script does this arithmetic for jobs of four sizes. It needs no GPU. Its three inputs are constants at the top of the file, and they are assumptions, not measurements: a save of {{< var c13.often.save >}} seconds, {{< var c13.often.restart >}} minutes to get a failed job running again, and one interruption for every {{< var c13.often.gpu_hours >}} hours of each GPU, a little over two years. The failure rate of a real cluster has to come from that cluster's own records.
+
+{{< include _generated/out_c13_often.html >}}
+
+Read down the first table. On 8 GPUs the job is interrupted every {{< var c13.often.g8.between >}} hours, the best interval is {{< var c13.often.g8.interval >}} minutes, and the loss is {{< var c13.often.g8.waste >}}%, which nobody would notice. On 4,096 GPUs, with exactly the same hardware, an interruption comes every {{< var c13.often.g4096.between >}} hours, the job should checkpoint every {{< var c13.often.g4096.interval >}} minutes, and {{< var c13.often.g4096.waste >}}% of the run is lost even when it does everything right.
+
+A formula built on averages deserves a check, so the second half of the script plays a long job through thousands of random failures and measures the time it loses.
+
+{{< include _generated/code_c13_simulate.html >}}
+
+::: {#fig-c13-interval}
+{{< include _generated/fig_c13_interval.html >}}
+
+Time lost by a simulated job on {{< var c13.often.gpus >}} GPUs, for nine checkpoint intervals. Each point is twice the interval of the one before.
+:::
+
+The lowest point of @fig-c13-interval is at the interval the formula predicts, {{< var c13.often.best >}} minutes, with {{< var c13.often.at_best >}}% of the run lost. More useful still is the shape. The bottom of the curve is wide: the loss is {{< var c13.often.half >}}% at half the best interval and {{< var c13.often.double >}}% at double. But the sides are steep. Checkpointing every {{< var c13.often.short >}} minutes loses {{< var c13.often.at_short >}}% of the run to saving, and checkpointing every {{< var c13.often.long >}} hours loses {{< var c13.often.at_long >}}% to repeated work. Being wrong by a factor of two costs little, and being wrong by a factor of sixteen costs a great deal.
+
+## Kill it and start it again
+
+Now the test that everything so far has prepared: take a real job on {{< var c13.run.gpus >}} GPUs, kill it without warning, start it again, and see whether it ends where an uninterrupted run ends.
+
+The job is `train.py`, a data-parallel run: every rank holds the same model, computes gradients on its own share of each batch, and averages them with the others through an all-reduce, the collective operation in which every rank contributes a tensor and every rank receives the sum. Two parts of the file matter here. The first is how it starts.
+
+{{< include _generated/code_c13_resume.html >}}
+
+There is no separate "resume mode". The program continues from the newest complete checkpoint, or starts at step 0 if there is none, so the response to a failure is to run the same command again. Two details are easy to get wrong. The shared file is loaded with `map_location="cpu"`, because a tensor saved from GPU 0 is otherwise restored *to GPU 0*, by every rank at once. And the last line loads a different file on each rank, the one holding that rank's own generator state.
+
+The second part is how it saves.
+
+{{< include _generated/code_c13_save_checkpoint.html >}}
+
+This is the folder version of the safe write. A `barrier` is a point where every rank waits for all the others. The first makes sure the folder exists before anyone writes into it. The second makes sure every rank's file is on disk before rank 0 gives the folder its final name.
+
+A small launcher runs this job three times. The first run goes to the end and provides the reference. The second is killed part of the way through with the signal that cannot be caught or handled, the equivalent of the machine losing power: no process gets a chance to save anything or to tidy up. The third is the same command again.
+
+{{< include _generated/out_c13_resume.html >}}
+
+::: {#fig-c13-timeline}
+{{< include _generated/anim_c13_timeline.html >}}
+
+The killed run and its restart. Work after the newest checkpoint is lost and done again.
+:::
+
+Read the output from the top. The first run trains {{< var c13.run.steps >}} steps on {{< var c13.run.gpus >}} GPUs and reports a fingerprint of its final weights, a short code computed from every bit of every weight. The second run is killed after step {{< var c13.run.reached >}}. Its newest complete checkpoint is the one of step {{< var c13.run.saved >}}, so {{< var c13.run.lost >}} steps of training existed only in memory and are gone.
+
+The third run finds that checkpoint, says so, and trains steps {{< var c13.run.first >}} to {{< var c13.run.steps >}}. Every one of those losses equals the loss the uninterrupted run recorded for the same step: {{< var c13.run.after >}} of {{< var c13.run.after_of >}}, compared bit for bit. The final weights have the same fingerprint.
+
+The last line is part of the test. A killed job can leave processes behind that still hold GPU memory, and the next job then fails for no reason of its own. The launcher counts them: {{< var c13.run.left >}}.
+
+In production the "same command again" is issued by a supervisor, such as the scheduler of a cluster or `torchrun` with its `--max-restarts` option. That only helps if the program resumes by itself when started, which is why `train.py` was written that way.
+
+## When one rank dies
+
+In that test the whole job was killed at once. More often a single process dies, because its GPU reported an error or it ran out of memory, and the others are left running. What they do next follows from how collectives work.
+
+A collective operation such as an all-reduce is an agreement between all the ranks. Each contributes its tensor and each receives the combined result, and the operation cannot produce that result for anyone until everyone has contributed. A rank that arrives early simply waits. Normally the wait is a few milliseconds.
+
+::: {#fig-c13-hang}
+{{< include _generated/anim_c13_hang.html >}}
+
+A collective completes only when every rank has arrived. When one rank is gone, the others have no way to know, and wait.
+:::
+
+From where the others stand, a rank that is dead looks the same as a rank that is slow. No error is raised, because nothing has gone wrong on any rank that is still alive.
+
+The last script of the chapter makes this happen and watches. Each rank repeats two things, some work of its own on its GPU and one all-reduce with the others, and before each of the two it writes a line to a file of its own saying what it is about to do.
+
+{{< include _generated/code_c13_worker.html >}}
+
+That file is a **heartbeat**: a regular sign of life that can be read from outside. The script starts this job on all the GPUs, waits until it is running steadily, and then removes one rank in three different ways.
+
+{{< include _generated/out_c13_dead.html >}}
+
+::: {#fig-c13-observed}
+{{< include _generated/fig_c13_observed.html >}}
+
+Every rank, {{< var c13.dead.watch >}} seconds after one of them was taken out, in the three experiments. On the right, how long it took until all the other ranks were gone.
+:::
+
+**A rank is killed, and nothing is watching.** In the first experiment the ranks are started as bare processes. Five seconds after rank {{< var c13.dead.victim >}} was killed, it is dead and its last heartbeat says it was working alone on step {{< var c13.dead.step >}}. The other {{< var c13.dead.survivors >}} ranks are alive, and the last heartbeat of {{< var c13.dead.waiting >}} of them is the same: waiting in the all-reduce of step {{< var c13.dead.step >}}. No error has been printed by anyone. Seen from outside the job is running: its processes exist and hold their GPUs.
+
+What ends the wait is a **timeout**. When a process group is created it can be given a limit on how long any collective may take, and `worker.py` sets it to 15 seconds. When the limit passes, each waiting rank reports that an operation timed out, which is the line quoted at the end of the experiment, and then shuts itself down. Shutting down is not instant either: the first of the survivors was gone {{< var c13.dead.alone_first >}} seconds after the failure and the last after {{< var c13.dead.alone_s >}}, well beyond the limit itself. And the limit has to be set. Without that argument the library's default applies, which in the version used here is ten minutes.
+
+**A rank is killed under torchrun.** `torchrun` is a supervisor: it starts the ranks and then watches them. The survivors are stuck exactly as before, but the supervisor sees from outside that one of its processes has died and stops all the others. In this run the other ranks were all gone {{< var c13.dead.sup_s >}} seconds after the failure, so by the time the script looks, five seconds on, every rank is dead. A dead rank becomes a dead job, quickly and visibly, and a dead job is something a scheduler can restart.
+
+**A rank is frozen under torchrun.** The third experiment shows the limit of that protection. Here the rank is not killed but stopped: the process still exists and simply makes no progress, which is how a rank looks when it is stuck reading data from a slow disk or waiting for memory. The supervisor sees nothing wrong, because no process has ended. Five seconds on, the picture is the same as in the first experiment, with a frozen rank in place of the dead one. Only the timeout rescues the job: a waiting rank gives up, that is a failure the supervisor can see, and it stops the rest at once. The first rank was gone after {{< var c13.dead.frozen_first >}} seconds and the last after {{< var c13.dead.frozen_s >}}, sooner than in the first experiment, because here nobody waits for the slowest rank to finish shutting down.
+
+So a long job needs two separate defences. A supervisor turns a dead process into a dead job. A timeout turns a silent wait into a dead process. With neither, a single failure leaves a job that holds its GPUs and does nothing.
+
+## Finding out who waits for whom
+
+A job that has stopped moving raises one question first: which rank is the cause? The answer is slightly backwards.
+
+**Read the heartbeats, and look for the odd one out.** In every experiment, {{< var c13.dead.survivors >}} ranks reported that they were waiting in the all-reduce. They are the ones visibly stuck, but they are all there for the same reason, and the reason is elsewhere. The rank that matters is the one whose last line is *different*: the one still "working alone", which never reached the collective. In a hang, the ranks waiting in a collective are the symptom. The rank that is not there is the cause. A heartbeat costs one small write per step.
+
+**Ask a stuck process where it is.** A job without heartbeats can still be questioned. `worker.py` registers a handler so that, on receiving a signal, the process writes out the line of Python it is executing, even if it is blocked inside a call. Rank 0 answered that it was on line {{< var c13.dead.line >}}, the `assert` that reads the result of the all-reduce, and not the all-reduce one line above it. This is what @sec-cluster met when timing copies: a call that uses the GPU returns as soon as the work has been queued, so a program stops not at the call that will never finish but at the first line that needs its answer.
+
+**Read what a rank says when it gives up, and notice what it leaves out.** The message in the output above says that an operation timed out and after how many milliseconds. It appears once for every surviving rank. It does not say which collective was being waited for, and it cannot say which rank failed to arrive, because the ranks that print it are exactly the ones that do not know. The message confirms that the job hung in communication. The heartbeats are what locate the cause. For more detail from below, NCCL, the library that carries the collectives, prints a log of its own when the environment variable `NCCL_DEBUG` is set to `INFO`.
+
+With those three sources, most hangs fall into one of a few kinds.
+
+- **A rank is dead.** The commonest reason is running out of GPU memory. This is why a step that might not fit should check the memory on every rank and agree on the result *before* entering a collective.
+- **A rank is alive but stuck or slow.** It is waiting for data, for a disk, or for a lock. Its heartbeat is the odd one out and its process still exists.
+- **The ranks disagree about what comes next.** Every rank must make the same collective calls in the same order. If one rank has one batch fewer than the others, as happens when the data does not divide evenly, it leaves its loop while the rest enter one more all-reduce. The same happens if a branch of the program is taken on some ranks only, or if part of the model received no gradient on one rank and is skipped there. Nobody is dead and nobody is slow, and the job stops all the same. The heartbeats then show ranks waiting in *different* operations, or one rank that has finished.
+
+None of these can be prevented entirely. A timeout makes the hang end, a supervisor makes the job end, a heartbeat says why, and the checkpoint is what makes all of it affordable, because the job that is started again loses minutes and not weeks.
+
+## Check yourself
+
+Decide on an answer before opening each one.
+
+::: {.callout-note collapse="true" title="A run is restarted from a checkpoint that holds the weights and the optimizer state. Its loss is worse than before the restart for a long time. What was forgotten?"}
+Most likely the step counter. Without it the learning-rate schedule begins again at warm-up, and the run takes tiny steps while it should be taking full ones. The data position and the random generators were forgotten too, but their effect is smaller.
+:::
+
+::: {.callout-note collapse="true" title="Why must every rank save something of its own, even when all ranks hold identical weights?"}
+Each rank draws its dropout from its own random generator, seeded differently from the others. The state of that generator exists only on that rank. The weights, optimizer state, step and data position are the same everywhere and are saved once.
+:::
+
+::: {.callout-note collapse="true" title="A job is moved from 64 GPUs to 4,096 of the same kind. The time to save a checkpoint stays the same. How should the checkpoint interval change?"}
+Failures become 64 times as frequent, and the best interval is the square root of 2 * C * M, so it becomes 8 times shorter. The fraction of the run that is lost grows by the same factor of 8.
+:::
+
+::: {.callout-note collapse="true" title="Find the flaw: one rank of our job crashed, so the job will stop with an error and the scheduler will restart it."}
+Only the crashed rank stops. The others wait inside their next collective for a contribution that never comes, and none of them has an error to report. Unless something is watching the processes from outside, or a timeout is set, the job occupies its GPUs and does nothing.
+:::
+
+## What to remember
+
+- A checkpoint is the weights, the optimizer state, the step counter, the data position and the random generators. The first two are 12 bytes for every parameter. The others are tiny, and leaving out any one of them changes the run.
+- Demand bit-for-bit equality from a restart and test for it. A restart that is only "close" cannot be told apart from one with a bug.
+- Write a checkpoint under a temporary name, wait for the disk, then rename. A crash during a save must never cost the previous checkpoint.
+- The best time between checkpoints is the square root of 2 * C * M: twice the save time, times the mean time between failures. More GPUs mean more failures and shorter intervals.
+- A dead or stuck rank does not crash a job. It leaves the others waiting inside a collective. Set a timeout, run under a supervisor, and give every rank a heartbeat.
+- In a hang, the rank to look at is the one that is *not* waiting in the collective.
