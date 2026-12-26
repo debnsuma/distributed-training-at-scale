@@ -31,6 +31,7 @@ book:
     - 13-checkpoints-and-failures.qmd
     - 14-scaling-efficiency.qmd
     - 15-feeding-the-gpus.qmd
+    - 16-many-machines.qmd
 
 format:
   html:
