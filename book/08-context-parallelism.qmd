@@ -1,0 +1,320 @@
+# Context parallelism {#sec-context}
+
+::: lede
+Some sequences are too long for one GPU whatever the size of the model, because attention compares every token with every other. Context parallelism cuts the sequence itself across GPUs and keeps it cut through the whole model. This chapter builds the one operation that makes the cut hard, attention, so that it gives exactly the same answer while no GPU ever sees the whole sequence.
+:::
+
+## When the sequence itself is too long
+
+@sec-memory ended with a rule: of everything a training step holds, only the activations depend on the data, and they grow in proportion to the number of tokens. Double the sequence, double the activations. That rule has one exception, and for long sequences the exception is larger than everything else put together.
+
+The exception is **attention**, the part of each layer where tokens exchange information. Here is all this chapter needs of it. Every token produces three vectors. Its **query** says what the token is looking for. Its **key** says what the token has to offer. Its **value** is what it hands over if chosen. To update one token, attention compares that token's query with the key of every token in the sequence, which gives one number per pair, called a **score**. The scores are turned into weights that add up to 1, and the token's new vector is the weighted average of all the values.
+
+The trouble is the phrase "every token in the sequence". A sequence of [S]{.dS} tokens has [S]{.dS} queries and [S]{.dS} keys, and a model computes a separate set of scores for each of its [H]{.dH} attention heads:
+
+$$\text{scores in one layer} = \dH * \dS * \dS$$
+
+Take a concrete case. A long document, or the source code of a mid-sized project, is easily {{< var c08.long >}} tokens. With {{< var c08.heads >}} heads that is {{< var c08.long_scores_billion >}} billion scores. At 4 bytes each they occupy {{< var c08.table.t65536 >}} GB, for one layer, on a GPU that has 80 GB in total. The first script of the chapter does this multiplication for a range of lengths.
+
+{{< include _generated/out_c08_table.html >}}
+
+Read down the top half. Each time the sequence doubles, the table of scores becomes four times larger. At {{< var c08.mid >}} tokens it is {{< var c08.table.t32768 >}} GB and fits. One doubling later it is {{< var c08.table.t65536 >}} GB and does not. The bottom half of the output is about the cure, and we will return to it.
+
+::: {#fig-c08-square}
+{{< include _generated/fig_c08_square.html >}}
+
+The table of scores of one attention layer at three sequence lengths, drawn so that area is memory. One doubling of the sequence takes it from well inside one GPU to well outside.
+:::
+
+Arithmetic deserves a check, so the next script runs attention over a whole sequence on one GPU and records the highest memory it reached. The queries, keys and values are random numbers, since memory and time depend only on shapes.
+
+{{< include _generated/out_c08_whole.html >}}
+
+::: {#fig-c08-whole}
+{{< include _generated/fig_c08_whole.html >}}
+
+Peak memory of attention over a whole sequence on one GPU of the {{< var a100.name >}}. Each doubling of the sequence costs about four times the memory.
+:::
+
+The measured peak sits just above the size of the table in every row, so the table really is what fills the GPU. Over the last doubling that fits, memory grows {{< var c08.whole.growth_memory >}} times and time {{< var c08.whole.growth_time >}} times. At {{< var c08.long >}} tokens the script declines to start, because the table alone is larger than the GPU.
+
+Two remarks before going on. Production attention code avoids storing this table: it works through it in small tiles and discards each one, using the very trick this chapter derives, and the same kernel can do the work of each ring step inside a GPU. That removes the scores from memory, but not the work, which still grows as $\dS * \dS$, nor the other activations a long sequence inflates. The code here stores each block of scores in plain sight, so that its size can be measured. And the usual ways of spreading a model over GPUs do not help. The batch is already a single sequence, and the scores are not weights. What has to be split is the sequence.
+
+## Cut the sequence and keep it cut
+
+**Context parallelism** does exactly that. With [G]{.dG} GPUs, each GPU takes $\dS / \dG$ tokens of the one sequence and holds only those, through every layer, from the first to the last.
+
+::: {#fig-c08-split}
+{{< include _generated/fig_c08_split.html >}}
+
+A sequence of 16 tokens cut over 4 GPUs. Each GPU holds the queries (Q), keys (K) and values (V) of its own 4 tokens and nothing else.
+:::
+
+For most of a layer this costs nothing. Scaling a token's vector, projecting it into a query, a key and a value, and passing it through the feed-forward part are all done one token at a time, so a GPU can do them for its own tokens without knowing that others exist.
+
+Attention is the one place where tokens look at each other. A language model uses **causal** attention: the query at position 9 may look at the keys at positions 0 to 9 and never at a later one, so that the model cannot peek at the text it is learning to predict. Most of those earlier keys now live on other GPUs.
+
+::: {#fig-c08-needs}
+{{< include _generated/fig_c08_needs.html >}}
+
+Every score of a causal attention layer for 16 tokens on 4 GPUs. A row is a query and a column is a key. Marigold marks the scores a GPU cannot compute alone, because the key is held somewhere else.
+:::
+
+GPU 0 is lucky: its tokens come first, so every key they may look at is at home. GPU 3 needs the keys and values of all three other GPUs. So keys and values have to travel, and there is a simple way to move them and a better one.
+
+## The simple fix: gather everything
+
+The chapter on collectives introduced the **all-gather**: every GPU contributes one piece, and every GPU ends up holding all the pieces. It is the obvious tool. Each GPU keeps its own queries, all-gathers the keys and the values, and has everything its queries need.
+
+{{< include _generated/code_c08_gathered.html >}}
+
+The keys and values themselves are small: [d]{.dd} numbers per head for each token, a few hundred megabytes in all even at {{< var c08.long >}} tokens. The catch is the scores. Each GPU now scores its $\dS / \dG$ queries against all [S]{.dS} keys, a strip of the table that is short but still full width:
+
+$$\text{scores on one GPU, gathered} = \dH * \frac{\dS}{\dG} * \dS$$
+
+That is the whole table divided by [G]{.dG}. The bottom half of the first script's output put numbers on it: with 2 GPUs the strip for {{< var c08.long >}} tokens is {{< var c08.split.g2.strip >}} GB, and it takes 8 GPUs to bring it down to {{< var c08.split.g8.strip >}} GB. Here is the run on 2 GPUs.
+
+{{< include _generated/out_c08_gather_g2.html >}}
+
+The first run is a safety check: on a sequence short enough to rebuild in one place, the result is compared with ordinary attention, and the two agree to within rounding. Then the measurements. The sequence that one GPU could not hold now runs, but only just: each GPU peaks at {{< var c08.g2.long.gather_peak >}} GB. The square is still in charge.
+
+## Ring attention
+
+The strip exists because every key arrived at once. Suppose instead that keys and values came to a GPU one **block** at a time, a block being the $\dS / \dG$ keys and values of one GPU. Then a GPU would only ever compute a small square of scores:
+
+$$\text{scores on one GPU, one block at a time} = \dH * \frac{\dS}{\dG} * \frac{\dS}{\dG}$$
+
+That is the whole table divided by $\dG * \dG$. With 8 GPUs the {{< var c08.table.t65536 >}} GB table becomes a {{< var c08.split.g8.block >}} GB block.
+
+::: {#fig-c08-three}
+{{< include _generated/fig_c08_three.html >}}
+
+The scores one GPU holds at one moment, to scale, for {{< var c08.long >}} tokens. Gathering every key leaves a full-width strip. Taking one block at a time leaves the small marigold square.
+:::
+
+**Ring attention** arranges this with the simplest possible traffic pattern. Picture card players round a table, each holding one hand. On a signal, everyone passes their hand to the right. After as many passes as there are players, less one, every player has held every hand, and nobody ever held more than one.
+
+The GPUs do the same with their blocks. They form a ring, with the last GPU joined back to the first. Each GPU's queries stay at home. At every step a GPU uses the block in its hands and passes it to its neighbour with a **point-to-point send**, the most basic kind of communication: one GPU sends one tensor to one named GPU.
+
+::: {#fig-c08-ring}
+{{< include _generated/anim_c08_ring.html >}}
+
+Ring attention on 4 GPUs. The queries never move. The blocks of keys and values travel one hop per step, and the row of small boxes shows which blocks each GPU has folded into its answer so far.
+:::
+
+Step through the animation and watch GPU 3. It starts with its own block. After the first hop it holds block 2, then block 1, then block 0. Three hops, and it has seen every key it needs without ever holding more than one visiting block. With [G]{.dG} GPUs the trip takes $\dG - 1$ hops.
+
+There is a gap in this story, and it is the heart of the chapter. To turn a query's scores into weights that add up to 1, attention divides by a sum over *every* score of that query. GPU 3 never has every score at once. When block 2 arrives, block 3 has already left. How can it divide by a sum it has never seen whole?
+
+## A softmax that arrives in pieces
+
+The step that turns scores into weights is called a **softmax**. For one query with scores $x_1, x_2, \dots$ and values $v_1, v_2, \dots$, attention computes
+
+$$\text{output} = \frac{e^{x_1} * v_1 + e^{x_2} * v_2 + \cdots}{e^{x_1} + e^{x_2} + \cdots}$$
+
+Each score becomes a positive weight $e^{x}$, and the output is the average of the values under those weights.
+
+A tiny example shows the way out. Take one query and four keys. Choose the scores so that the weights come out as the whole numbers 1, 4, 2 and 8, and let the values be 3, 6, 9 and 12. All at once:
+
+$$\frac{1 * 3 + 4 * 6 + 2 * 9 + 8 * 12}{1 + 4 + 2 + 8} = \frac{141}{15} = 9.4$$
+
+Now let the keys arrive two at a time. The top of the fraction is a plain sum and so is the bottom, and a sum does not care in what order its terms arrive. So keep two running numbers. The first two keys give 5 for the bottom and 27 for the top. The second pair adds 10 to the bottom and 114 to the top. That is 141 over 15 once more. Nothing was approximated. The division was simply postponed until the last key had been seen.
+
+That would be the whole method but for one practical problem. The weight $e^{x}$ grows explosively: $e^{100}$ is a number with 44 digits, far beyond what a 32-bit number can hold, and nothing in a model guarantees that scores stay small. The standard cure is to measure every score against the largest one, $m$, and use $e^{x - m}$. That divides the top and the bottom of the fraction by the same amount, so the answer is unchanged, and every weight now lies between 0 and 1.
+
+With blocks, the largest score is not known in advance, so it becomes a third running number. When a new block raises the maximum from $m$ to $m'$, everything kept so far was measured against the old maximum, and is re-expressed against the new one by multiplying it by $e^{m - m'}$. The complete rule for folding in one block is
+
+$$\begin{aligned}
+m' &= \max(m, \text{largest score in the block}) \\
+\text{sum}' &= \text{sum} * e^{m - m'} + \sum_{\text{block}} e^{x - m'} \\
+\text{values}' &= \text{values} * e^{m - m'} + \sum_{\text{block}} e^{x - m'} * v
+\end{aligned}$$
+
+and after the last block the output is values divided by sum. This is the **online softmax**: online because it takes its input a piece at a time and never needs all of it at once.
+
+Follow it on the same four numbers. In the first block the largest weight is 4, so both weights are divided by 4: the running sum is 0.25 + 1 = 1.25 and the running values are 27 / 4 = 6.75. The second block contains the weight 8, so the maximum rises and the kept numbers are halved, to 0.625 and 3.375. The new block then adds 0.25 + 1 to the sum and 114 / 8 to the values. The script prints each stage.
+
+{{< include _generated/out_c08_softmax.html >}}
+
+The running numbers after each block are the ones just worked out by hand, and the final division gives {{< var c08.soft.answer >}}, as before. The running numbers are always a valid answer for the keys seen so far, which is why blocks may arrive in any order. The last lines show what the maximum is for: with scores near 100, computing $e^{x}$ directly gives `{{< var c08.soft.naive >}}`, not a number at all, while the running maximum gives {{< var c08.soft.safe >}}.
+
+Here is the function every script in this chapter uses, beside the five things it does.
+
+::: {#fig-c08-fold .column-page-right}
+{{< include _generated/panel_c08_fold.html >}}
+
+Folding one block of keys and values into the running answer. Blocks 3 to 5 are the online softmax. Block 1 is the causal mask at work.
+:::
+
+Block 1 deserves a word. A query that comes before every key in the block may look at none of them, and a key that comes after every query is of no use here. Those rows and columns are cut away before anything is computed, and if nothing is left the function returns at once. Inside what remains, scores the mask forbids are set to minus infinity, which the exponential turns into a weight of exactly zero.
+
+Does a ring built from this function really give the answer of ordinary attention? The third script plays a whole ring on one device: 16 tokens, 4 GPUs' worth of blocks, the same folds in the same order, with no network involved.
+
+{{< include _generated/out_c08_paper.html >}}
+
+The first lines are the timetable of the ring: which block is in each GPU's hands at each step. The line to look for is the "largest difference from ordinary attention". It is about `{{< var c08.paper.error >}}`, the rounding error of the arithmetic itself. Ring attention is not an approximation of attention. It is attention, computed in a different order.
+
+## The mask makes the work uneven
+
+The same output holds a problem the animation already hinted at, when GPU 0 kept skipping blocks. Look at the scores each GPU needs when the tokens are handed out in order. GPU 0 holds the first four tokens, which may look at very few keys: it needs {{< var c08.paper.needed_first >}} scores. GPU 3 holds the last four, which look at nearly everything: it needs {{< var c08.paper.needed_last >}}, about {{< var c08.paper.needed_ratio >}} times as many.
+
+This matters because a ring moves at the pace of its slowest member. With the tokens in order, GPU 3 computes a full block at every step while GPU 0 computes one block and then waits.
+
+The cure is to hand the tokens out differently. Give each GPU one run of tokens from the front of the sequence and the matching run from the back, so that everyone holds some early tokens, which need few scores, and some late ones, which need many.
+
+{{< include _generated/code_c08_positions.html >}}
+
+::: {#fig-c08-balance}
+{{< include _generated/fig_c08_balance.html >}}
+
+The scores each GPU needs for 16 tokens under the causal mask. With the tokens in order the work grows from GPU to GPU. With one run from each end, every GPU has the same amount.
+:::
+
+With this **balanced** layout every GPU needs exactly {{< var c08.paper.needed_even >}} scores. The total, {{< var c08.paper.needed_total >}}, is unchanged, as it must be: the same attention is being computed, and only who does the work has changed. The counts of scores computed are a little larger than the scores needed, because the function computes whole rectangles and masks some entries. In order, the busiest GPU computes {{< var c08.paper.computed_last >}} scores, a full block of 16 at every step. Balanced, each GPU computes {{< var c08.paper.computed_even >}}, and after its own block never more than 8 in a step. The balanced ring matches ordinary attention just as closely, on one condition that is easy to get wrong: every GPU must work with a token's position in the *whole* sequence, never its place within the local piece. The mask is decided by those global positions, and so is any position information a model mixes into its queries and keys.
+
+Other layouts balance the work too. Dealing the tokens out one at a time, token 0 to GPU 0, token 1 to GPU 1 and round again, called a striped layout, is nearly as even, and a zig-zag that deals forwards and then backwards is exactly even. They cut each GPU's share into many small pieces. The two-run layout used here is the coarsest that balances exactly, and it keeps the trimming in `fold` simple.
+
+## Do not wait for the next block
+
+One inefficiency is left. As described so far, a GPU folds in a block, passes it on, then waits for the next. But a block is not changed by being used. A GPU can start sending it on, and start receiving the next one, *before* it begins to compute. @sec-cluster ended on this very point: communication is free only when it overlaps with useful computing.
+
+{{< include _generated/code_c08_pass_on.html >}}
+
+The call returns at once, with two tickets to wait on later. The one subtlety is that the send and the receive are queued together, in a single call. If every GPU in a ring first sent and only then received, each send would wait for a receiver that is itself busy sending, all the way round, and the ring could lock up for ever. With that helper, ring attention on one GPU is a short loop.
+
+::: {#fig-c08-loop .column-page-right}
+{{< include _generated/panel_c08_loop.html >}}
+
+One trip round the ring as each GPU runs it. Step 2 returns immediately, so step 3 computes while the blocks are in flight.
+:::
+
+Whether the computation really hides the transfer depends on the size of the block, for a pleasing reason. Folding in a block of $s$ tokens means computing $s * s$ scores. Sending it means moving $s$ keys and values. Double the block and the computation takes four times as long while the transfer takes twice as long, so large blocks hide their own delivery and small ones may not. The next script times three things on 8 GPUs: computing alone, passing a block on alone, and both together.
+
+{{< include _generated/out_c08_overlap.html >}}
+
+::: {#fig-c08-overlap}
+{{< include _generated/fig_c08_overlap.html >}}
+
+Time to fold in one block and time to pass one block to a neighbour, for growing block sizes on 8 GPUs of the {{< var a100.name >}}.
+:::
+
+The two curves part company as predicted. From the smallest block to the largest the block grows {{< var c08.overlap.block_growth >}} times, the computation about {{< var c08.overlap.compute_growth >}} times, and the transfer only {{< var c08.overlap.transfer_growth >}} times. The computation grows by less than the square of the block would suggest, because the smallest blocks are too small to keep a GPU fully busy.
+
+That the transfer grows by even *less* than the block is the surprise. The smallest block is {{< var c08.overlap.small.sent_mb >}} MB. At the bandwidth measured in @sec-cluster it should cross a link in about {{< var c08.overlap.small.by_bandwidth >}} ms. It takes {{< var c08.overlap.small.transfer >}} ms. A small transfer is almost all fixed cost: setting the exchange up, starting it and confirming that it finished take a few tenths of a millisecond however little is sent.
+
+The overlap works where it matters. With the largest block, computing alone takes {{< var c08.overlap.large.compute >}} ms and computing while a block is passed on takes {{< var c08.overlap.large.together >}} ms: the transfer has all but disappeared behind the computation. With the smallest block the picture is less comfortable. The transfer is already {{< var c08.overlap.small.share_percent >}}% as long as the computation, and most of it is fixed cost that a computation of about a millisecond has little room to hide. So ring attention wants large blocks: a long sequence shared among not too many GPUs.
+
+## A different cut: trade tokens for heads
+
+There is a second well-known way to give attention what it needs, often called Ulysses, and it starts from a different observation. Attention heads never talk to each other. Head 3 uses only the queries, keys and values of head 3. So a GPU that held *every token* of a few heads could run ordinary attention on those heads with nothing missing.
+
+That suggests a swap. Before attention, each GPU holds all the heads of its own tokens. Re-deal the data so that each GPU holds all the tokens of its own share of the heads, attend, and deal it back. The collective that does this is the **all-to-all**, introduced in the chapter on collectives: every GPU sends a different piece to every other GPU in one exchange.
+
+::: {#fig-c08-swap}
+{{< include _generated/fig_c08_swap.html >}}
+
+The all-to-all before attention, for 16 tokens, 8 heads and 4 GPUs. Each GPU keeps the piece on the diagonal and sends the other three, one to each of the other GPUs.
+:::
+
+{{< include _generated/code_c08_swap.html >}}
+
+Three exchanges carry the queries, keys and values one way, and a fourth carries the outputs back. Between them sits plain attention over the whole sequence, with no ring and no running softmax.
+
+{{< include _generated/out_c08_swap_g8.html >}}
+
+Set the two methods side by side, for {{< var c08.long >}} tokens on 8 GPUs.
+
+| | Ring | All-to-all |
+|---|---|---|
+| What moves | keys and values | queries, keys, values, outputs |
+| Rounds of communication | $\dG - 1$, one after another | 2, each a single exchange |
+| Sent by one GPU for one layer | {{< var c08.g8.swap.ring_sent_mb >}} MB | {{< var c08.g8.swap.swap_sent_mb >}} MB |
+| Scores one GPU faces | $\dH * (\dS / \dG) * (\dS / \dG)$ | $(\dH / \dG) * \dS * \dS$ |
+| Limit on [G]{.dG} | none | must divide the number of heads |
+
+The all-to-all wins on communication, and the gap widens with more GPUs. In the ring every block visits every GPU, so each GPU sends its keys and values $\dG - 1$ times. In the all-to-all every number moves at most once each way, so a GPU never sends more than four tensors' worth however many GPUs there are. It also needs only two rounds, which matters on slow links, where every round pays a fixed cost.
+
+The ring wins on what a GPU must face at once. After the swap a GPU holds a full [S]{.dS} by [S]{.dS} table for its heads: the whole table divided by [G]{.dG}, the same as gathering, where the ring divides by $\dG * \dG$. In this chapter's code, which stores its scores, that is the measured peak of {{< var c08.g8.swap.peak >}} GB against {{< var c08.g8.long.ring_peak >}} GB for the ring. With a tiled attention kernel inside each GPU the scores are not stored in either method, and the difference that remains is the per-token activations, which both methods divide by [G]{.dG}. And the swap cannot use more GPUs than there are heads: with {{< var c08.heads >}} heads, 8 GPUs leave each GPU exactly {{< var c08.g8.swap.heads_each >}}.
+
+The two can also be combined: the all-to-all inside a group of well-connected GPUs, and a ring between groups.
+
+## Whole, gathered and ring, measured
+
+Everything is now in place for the comparison the chapter has been building towards: the same long sequence under each method, on 2, 4 and 8 GPUs. Here is the ring on 8.
+
+{{< include _generated/out_c08_ring_g8.html >}}
+
+Start with memory, since memory is why this chapter exists.
+
+::: {#fig-c08-memory}
+{{< include _generated/fig_c08_memory.html >}}
+
+Peak memory on the fullest GPU for one attention layer over {{< var c08.long >}} tokens, with every key gathered and with the ring.
+:::
+
+| {{< var c08.long >}} tokens | 2 GPUs | 4 GPUs | 8 GPUs |
+|---|---:|---:|---:|
+| Gathered, peak memory | {{< var c08.g2.long.gather_peak >}} GB | {{< var c08.g4.long.gather_peak >}} GB | {{< var c08.g8.long.gather_peak >}} GB |
+| Ring, peak memory | {{< var c08.g2.long.ring_peak >}} GB | {{< var c08.g4.long.ring_peak >}} GB | {{< var c08.g8.long.ring_peak >}} GB |
+| Gathered, time | {{< var c08.g2.long.gather_ms >}} ms | {{< var c08.g4.long.gather_ms >}} ms | {{< var c08.g8.long.gather_ms >}} ms |
+| Ring, tokens in order, time | {{< var c08.g2.long.order_ms >}} ms | {{< var c08.g4.long.order_ms >}} ms | {{< var c08.g8.long.order_ms >}} ms |
+| Ring, balanced, time | {{< var c08.g2.long.ring_ms >}} ms | {{< var c08.g4.long.ring_ms >}} ms | {{< var c08.g8.long.ring_ms >}} ms |
+| All-to-all, peak memory | {{< var c08.g2.swap.peak >}} GB | {{< var c08.g4.swap.peak >}} GB | {{< var c08.g8.swap.peak >}} GB |
+| All-to-all, time | {{< var c08.g2.swap.ms >}} ms | {{< var c08.g4.swap.ms >}} ms | {{< var c08.g8.swap.ms >}} ms |
+
+The gathered rows are the strip and the ring rows are the block, each with a little on top for the queries, keys, values and the mask. The ratio between them is the extra division by [G]{.dG} that the arithmetic promised: the ring's peak is about {{< var c08.g2.long.peak_ratio >}} times lower on 2 GPUs, {{< var c08.g4.long.peak_ratio >}} times on 4 and {{< var c08.g8.long.peak_ratio >}} times on 8. The sequence that one GPU could not hold at all runs on 8 GPUs with {{< var c08.g8.long.ring_peak >}} GB on each.
+
+::: {#fig-c08-time}
+{{< include _generated/fig_c08_time.html >}}
+
+Time for one attention layer over {{< var c08.long >}} tokens on the slowest GPU, with every key gathered and with the balanced ring.
+:::
+
+Time is where the measurement departs from what one would guess. The ring makes $\dG - 1$ separate exchanges where gathering makes one, so it ought to be the slower of the two. It is the faster: by about {{< var c08.g2.long.ring_vs_gather >}} times on 2 GPUs and {{< var c08.g8.long.ring_vs_gather >}} times on 8.
+
+The reason is not communication. It is the mask again. The gathered version scores a GPU's queries against the entire sequence in one strip and then blanks out the future. The ring meets the keys one block at a time, and `fold` never computes a block, or part of a block, that lies wholly in the future. Close to half of a causal table is future, so that is a great deal of work not done.
+
+The row for the ring with tokens in order makes the point from the other side. On 8 GPUs it takes {{< var c08.g8.long.order_ms >}} ms, against {{< var c08.g8.long.gather_ms >}} ms gathered. That is no coincidence. With tokens in order the last GPU skips nothing: over the whole trip it scores its queries against every key, which is exactly the gathered strip, cut into [G]{.dG} pieces. Same arithmetic, same time, which says that the ring's seven hops cost next to nothing here. Balancing then takes the busiest GPU from {{< var c08.g8.long.order_busiest >}} million scores to {{< var c08.g8.long.even_busiest >}} million, and the time falls by a factor of {{< var c08.g8.long.balance_gain >}}, almost exactly in step with the work.
+
+The all-to-all rows sit close to the gathered ones in both memory and time, {{< var c08.g8.swap.ms >}} ms against {{< var c08.g8.swap.gather_ms >}} ms on 8 GPUs, for the same reason: each GPU computes a full-width share of the table and masks half of it.
+
+One comparison needs care. At {{< var c08.mid >}} tokens, which one GPU can still hold, the single GPU takes {{< var c08.whole.t32768.ms >}} ms and the balanced ring on 8 GPUs takes {{< var c08.g8.mid.ring_ms >}} ms. That is {{< var c08.g8.mid.speedup >}} times faster, which sounds like more than 8 GPUs can deliver. It is not a miracle: the single-GPU script computes the full table and masks half of it, while the ring skips most of that half. The fair summary is narrower: on this machine, with blocks of this size, ring attention loses very little to communication.
+
+Now the price, as plainly as the saving. The ring does not send less data than the all-gather: either way, every block of keys and values has to reach every GPU. At {{< var c08.long >}} tokens on 8 GPUs one block is {{< var c08.sent.block_mb >}} MB, and in one trip each GPU passes on 7 of them. One hop of that size took about {{< var c08.sent.hop_ms >}} ms in the overlap run, so a trip spends about {{< var c08.sent.trip_ms >}} ms on the links, roughly {{< var c08.sent.share_percent >}}% of the layer's time, most of it hidden behind computing. What the ring changes is not how much travels but how much is held at once, and it pays with $\dG - 1$ rounds of communication, each of which must finish before the next can start. Three limits follow.
+
+- **The blocks must be large.** With short sequences or very many GPUs the blocks shrink, the fixed cost of each hop stops being hidden, and $\dG - 1$ hops of it add up. The check run at the top of the output above shows it: at {{< var c08.g8.check_tokens >}} tokens on 8 GPUs a block is {{< var c08.g8.check_block >}} tokens, and the ring takes {{< var c08.g8.check_ring_ms >}} ms where gathering takes {{< var c08.g8.check_gather_ms >}} ms.
+- **The links must be fast.** These hops ran over direct links inside one machine. Between machines they are slower, and a ring is only as fast as its slowest link.
+- **Training makes the trip twice.** Everything measured here is the forward pass. The backward pass needs the same $\dG - 1$ rounds in reverse: each block travels round again, collecting from every GPU the gradient that GPU's queries contribute to its keys and values, until it is back with its owner.
+
+For a sequence that fits on one GPU, context parallelism is pure overhead. It earns its place when the sequence is the thing that does not fit. On a machine with a single GPU there is no ring to form, which the scripts report instead of failing. This is the {{< var spark.name >}}:
+
+{{< include _generated/out_c08_spark.html >}}
+
+## Check yourself
+
+Decide on an answer before opening each one.
+
+::: {.callout-note collapse="true" title="A sequence is made four times longer. How many times more GPUs keep one GPU's scores the same size, with gathering and with the ring?"}
+With gathering the strip is S / G by S, so it grows 16 times and needs 16 times the GPUs. With the ring the block is S / G by S / G, so 4 times the GPUs bring it back to the same size.
+:::
+
+::: {.callout-note collapse="true" title="Why can a GPU in the ring discard a block of scores before it has seen the other blocks?"}
+The output is a sum of weighted values divided by a sum of weights, and both sums can be built up a block at a time. The GPU keeps three running numbers for each query: the largest score so far, the sum of the weights and the weighted sum of the values. One division at the end gives the exact answer.
+:::
+
+::: {.callout-note collapse="true" title="With the tokens handed out in order, which GPU sets the pace of the ring, and why?"}
+The last one. Its tokens come at the end of the sequence and may look at every earlier key, so it computes a full block at every step. The first GPU's tokens may look at almost nothing, so it finishes at once and waits. Giving each GPU tokens from both ends of the sequence evens this out.
+:::
+
+::: {.callout-note collapse="true" title="Find the flaw: ring attention saves memory because it sends less data between GPUs than the alternatives."}
+It sends as much as an all-gather and more than the all-to-all swap. Every block of keys and values still visits every GPU. The saving comes from holding one visiting block at a time, and so computing one small block of scores at a time. The cost is G - 1 separate rounds of communication instead of one.
+:::
+
+## What to remember
+
+- Attention computes a score for every pair of tokens, so its table grows as S * S. Doubling a sequence quadruples it, and a long enough sequence outgrows any GPU.
+- Context parallelism gives each GPU S / G tokens for the whole model, and everything except attention then runs with no communication. Gathering every key onto every GPU divides the scores on a GPU by G. Passing keys and values round a ring, one block per step, divides them by G * G.
+- The online softmax keeps a running maximum, a running sum and running weighted values, and folds in one block at a time. The result is exactly ordinary attention, not an approximation.
+- The causal mask gives late tokens more work than early ones. Handing each GPU tokens from both ends of the sequence balances it, and a ring is only as fast as its busiest GPU.
+- The ring sends as much data as the all-gather. It saves memory, not communication, and it pays off only when blocks are large enough to hide their own transfer.
+- Swapping the split from tokens to heads with an all-to-all sends far less, in two rounds, but leaves each GPU a full table for its heads and cannot use more GPUs than there are heads.
