@@ -1,23 +1,7 @@
-# Every target runs through uv. `make setup` is the only step a fresh clone needs.
-.PHONY: setup check test lint run book
+# Builds the book. The code and the measured results it is built from live in the code
+# repository, checked out beside this one as distributed-training-at-scale-code (or set CODE_DIR).
+.PHONY: book lint
 
-setup:
-	uv sync
-
-check:
-	uv run python -m dts
-
-test:
-	uv run pytest -q
-
-lint:
-	uv run ruff check .
-
-# Runs every chapter. To run one, use:  bash code/<chapter>/run.sh
-run: check
-	@for script in code/*/run.sh; do bash $$script || exit 1; done
-
-# The book tools need two small packages and no GPU, so they run without the project install.
 KIT := uv run --no-project --with pygments --with pyyaml --with pypdf python -m
 
 book:
@@ -25,3 +9,6 @@ book:
 	cd book && quarto render
 	$(KIT) bookkit.site book/_book
 	$(KIT) bookkit.pdf book
+
+lint:
+	uv run --no-project --with ruff ruff check .

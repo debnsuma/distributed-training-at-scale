@@ -93,7 +93,7 @@ The run uses a batch of {{< var step.batch >}} sequences of {{< var step.tokens 
 Memory held after each phase of three training steps, measured on the {{< var a100.name >}}. The first step is lower than the others because the optimizer has not created its state yet.
 :::
 
-This table repays slow reading, because the whole story of the chapter is in the "held" column. Follow step 1 line by line.
+This output repays slow reading, because the whole story of the chapter is in the "held" figures. Follow step 1 line by line.
 
 - **After loading the weights: {{< var step.after_load >}} GB.** Only the weights are on the GPU.
 - **After the forward pass: {{< var step.s1_forward >}} GB.** Memory has more than quadrupled, and nothing has been learned yet. The increase is the activations, every layer's output being kept for the backward pass.
@@ -140,11 +140,11 @@ The last script measures how much a forward pass adds as the sequences get longe
 Memory added by one forward pass for a batch of {{< var step.batch >}} sequences, measured on the {{< var a100.name >}}.
 :::
 
-Start with the 32-bit column, which behaves exactly as one would hope. Every time the sequences double in length, the memory doubles. Activations are in proportion to the number of tokens in the batch, and that makes the batch the one real lever on memory. When a job runs out of memory, shortening the sequences or shrinking the batch is what brings it back, because nothing else can give.
+Start with the 32-bit figures, which behaves exactly as one would hope. Every time the sequences double in length, the memory doubles. Activations are in proportion to the number of tokens in the batch, and that makes the batch the one real lever on memory. When a job runs out of memory, shortening the sequences or shrinking the batch is what brings it back, because nothing else can give.
 
 That lever is not free, which is why it is not simply set to its minimum. A larger batch lets each step learn from more examples, so training needs fewer steps to make the same progress. A smaller batch saves memory and pays for it in time. This tension between memory and speed comes back again and again in distributed training.
 
-Now the 16-bit column, which holds a real surprise. At 256 tokens, mixed precision uses *more* memory than 32-bit, by a full gigabyte. At 512 tokens the two are level. Only for longer sequences does mixed precision come out ahead, and then its lead keeps growing.
+Now the 16-bit figures, which holds a real surprise. At 256 tokens, mixed precision uses *more* memory than 32-bit, by a full gigabyte. At 512 tokens the two are level. Only for longer sequences does mixed precision come out ahead, and then its lead keeps growing.
 
 What is going on? In PyTorch, mixed precision does not convert the model to 16 bits. The weights stay in 32 bits, because the optimizer needs that precision to apply very small updates. Instead, each layer makes a 16-bit *copy* of its weights at the moment it runs, and those copies have to be kept until the backward pass has used them. So mixed precision does two things at once. It halves the activations, and it adds a temporary 16-bit copy of the whole model, about 2 bytes for every parameter. With short sequences there are few activations to halve, so the extra copy is the larger effect. With long sequences the saving wins.
 

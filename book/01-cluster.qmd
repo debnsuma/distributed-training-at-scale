@@ -59,7 +59,7 @@ Timing a copy between two devices. Steps 3 and 5 are the ones that are easy to g
 
 **Warm up first.** The first time two devices exchange data, a number of things are set up behind the scenes that later copies simply reuse. If those first copies were timed, the result would mostly measure the setup. So step 2 performs a few copies and ignores how long they took.
 
-**Wait before reading the clock.** This is the mistake nearly everyone makes once. When a program asks a GPU to do something, the call returns as soon as the request has been *queued*. The GPU gets to it a moment later, while the program has already moved on. A clock read right after the copy would therefore show that it took almost no time, and the bandwidth would appear to be impossibly high. The `timer` in step 3 guards against this. It waits for every GPU to finish all pending work before starting the clock, and waits again before stopping it.
+**Wait before reading the clock.** This is the mistake nearly everyone makes once. When a program asks a GPU to do something, the call returns as soon as the request has been *queued*. The GPU gets to it a moment later, while the program has already moved on. A clock read right after the copy would therefore show that it took almost no time, and the bandwidth would appear to be impossibly high. The `now()` calls in step 3 guard against this. The function waits for every GPU to finish all pending work before it reads the clock, once before the copies and once after.
 
 {{< include _generated/code_timer.html >}}
 
@@ -143,7 +143,7 @@ On this machine that is {{< var a100.bf16 >}} TFLOP per second divided by {{< va
 
 That is the exchange rate of this machine: **sending one gigabyte to a neighbouring GPU costs about as much time as {{< var a100.tflop_per_gb >}} trillion operations of 16-bit arithmetic.**
 
-A number like that turns vague worries into arithmetic. Here is an example. The next chapter builds a model with {{< var model.billions >}} billion parameters. Its gradients, one 32-bit number for each parameter, come to {{< var model.gradients_gb >}} GB. Suppose a method requires each GPU to send its gradients to a neighbour once per training step. At {{< var a100.gpu_to_gpu >}} GB per second that takes about {{< var a100.grad_send_ms >}} ms.
+A number like that turns vague worries into arithmetic. Here is an example. @sec-memory builds a model with {{< var model.billions >}} billion parameters. Its gradients, one 32-bit number for each parameter, come to {{< var model.gradients_gb >}} GB. Suppose a method requires each GPU to send its gradients to a neighbour once per training step. At {{< var a100.gpu_to_gpu >}} GB per second that takes about {{< var a100.grad_send_ms >}} ms.
 
 Is {{< var a100.grad_send_ms >}} ms a lot? It depends entirely on how long a step takes. If a step takes a full second, the communication is a rounding error. If a step takes 50 ms, it is a third of the step, and adding GPUs will bring far less speed-up than hoped. The method is the same in both cases. Only the ratio between computing and communicating changed.
 

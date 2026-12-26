@@ -16,7 +16,7 @@ from pathlib import Path
 
 import yaml
 
-from bookkit import charts, figures
+from bookkit import charts, figures, results_root
 from bookkit.anim import player
 from bookkit.listing import listing, panel, terminal
 from bookkit.svg import Fig
@@ -30,9 +30,9 @@ GB = 2**30
 
 
 def result(machine: str, chapter: str, name: str) -> dict:
-    path = ROOT / "results" / MACHINES[machine][0] / chapter / f"{name}.json"
+    path = results_root() / MACHINES[machine][0] / chapter / f"{name}.json"
     if not path.exists():
-        raise SystemExit(f"missing result {path.relative_to(ROOT)}: run `make run` on that machine")
+        raise SystemExit(f"missing result {path}: run `make run` on that machine")
     return json.loads(path.read_text())
 
 
@@ -47,7 +47,7 @@ def variables() -> dict:
         bw = result(m, "01-cluster", "02_link_bandwidth")
         cr = result(m, "01-cluster", "03_compute_rate")
         act = result(m, "02-memory-wall", "03_activation_growth")
-        env = inv["env"]
+        env = json.loads((results_root() / MACHINES[m][0] / "machine.json").read_text())
         entry = {
             "name": pretty, "gpu": env["gpu"], "gpus": env["gpu_count"],
             "memory_gb": f"{env['memory_gb']:.0f}", "torch": env["torch"].split("+")[0],
@@ -153,7 +153,7 @@ def build_figures() -> dict[str, Fig]:
 PANELS = {
     "timed_copy": ("timed_copy", "code/01-cluster/02_link_bandwidth.py", "copy_rate",
                    {1: ["buffer(src), buffer(dst)"], 2: ["range(WARMUP)", "not timed"],
-                    3: ["with timer()"], 4: ["range(REPEATS)", "b.copy_(a)"],
+                    3: ["start = now()", "seconds = now()"], 4: ["range(REPEATS)", "b.copy_(a)"],
                     5: ["return BUFFER_BYTES"]},
                    "code-wide"),
     "training_step": ("training_step", "code/02-memory-wall/02_measure_step.py",
@@ -178,15 +178,15 @@ OUTPUTS = {
 LISTINGS = {
     "count_parameters": ("code/02-memory-wall/llama_shape.py", "count_parameters"),
     "record": ("code/02-memory-wall/02_measure_step.py", "record"),
-    "timer": ("dts/__init__.py", ("class timer:", "self.ms = ")),
+    "timer": ("code/01-cluster/02_link_bandwidth.py", "now"),
 }
 
 
 def output(machine: str, chapter: str, script: str, clip=None, command: str = "") -> str:
     """The saved output of one script on one machine, as a terminal card."""
-    path = ROOT / "results" / MACHINES[machine][0] / chapter / f"{script}.txt"
+    path = results_root() / MACHINES[machine][0] / chapter / f"{script}.txt"
     if not path.exists():
-        raise SystemExit(f"missing output {path.relative_to(ROOT)}: run `make run` on that machine")
+        raise SystemExit(f"missing output {path}: run `make run` on that machine")
     command = command or f"uv run python code/{chapter}/{script}.py"
     return terminal(command, path.read_text(), f"on the {MACHINES[machine][1]}", clip)
 

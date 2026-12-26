@@ -18,6 +18,7 @@ book:
     - index.qmd
     - 01-cluster.qmd
     - 02-memory-wall.qmd
+    - 06-tensor-parallelism.qmd
 
 format:
   html:
@@ -33,7 +34,7 @@ format:
     html-math-method: mathjax
     smooth-scroll: true
     grid:
-      sidebar-width: 290px
-      body-width: 840px
+      sidebar-width: 270px
+      body-width: 800px
       margin-width: 200px
       gutter-width: 2rem
