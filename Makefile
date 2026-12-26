@@ -17,14 +17,14 @@ lint:
 	uv run ruff check .
 
 ch1:
-	uv run python $(CH1)/01_inventory.py
-	uv run python $(CH1)/02_link_bandwidth.py
-	uv run python $(CH1)/03_compute_rate.py
+	uv run python -m dts.run $(CH1)/01_inventory.py
+	uv run python -m dts.run $(CH1)/02_link_bandwidth.py
+	uv run python -m dts.run $(CH1)/03_compute_rate.py
 
 ch2:
-	uv run python $(CH2)/01_bytes_per_parameter.py
-	uv run python $(CH2)/02_measure_step.py
-	uv run python $(CH2)/03_activation_growth.py
+	uv run python -m dts.run $(CH2)/01_bytes_per_parameter.py
+	uv run python -m dts.run $(CH2)/02_measure_step.py
+	uv run python -m dts.run $(CH2)/03_activation_growth.py
 
 run: check ch1 ch2
 

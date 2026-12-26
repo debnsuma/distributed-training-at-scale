@@ -1,0 +1,23 @@
+model: 1.18 billion parameters, batch 4 x 1024 tokens
+
+step  after                       held        peak
+   0  loading the weights      4.46 GB     4.46 GB
+   1  forward                 19.80 GB    19.80 GB
+   1  backward                 8.85 GB    20.77 GB
+   1  optimizer step          17.63 GB    22.08 GB
+   1  clearing gradients      13.24 GB    17.63 GB
+   2  forward                 28.58 GB    28.58 GB
+   2  backward                17.68 GB    29.56 GB
+   2  optimizer step          17.68 GB    22.08 GB
+   2  clearing gradients      13.24 GB    17.68 GB
+   3  forward                 28.58 GB    28.58 GB
+   3  backward                17.68 GB    29.56 GB
+   3  optimizer step          17.68 GB    22.07 GB
+   3  clearing gradients      13.24 GB    17.68 GB
+
+                 measured   arithmetic
+weights           4.46 GB      4.39 GB
+gradients         4.39 GB      4.39 GB
+optimizer         8.78 GB      8.78 GB
+activations      15.34 GB depends on the batch
+highest point    29.56 GB   reached during: backward, step 2

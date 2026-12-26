@@ -15,7 +15,7 @@ from pathlib import Path
 import yaml
 
 from bookkit import charts, figures
-from bookkit.listing import listing, panel
+from bookkit.listing import listing, panel, terminal
 from bookkit.svg import Fig
 from bookkit.theme import page_head
 
@@ -162,11 +162,30 @@ PANELS = {
                       "code-wide"),
 }
 
+OUTPUTS = {
+    "inventory": (PRIMARY, "01-cluster", "01_inventory"),
+    "bandwidth": (PRIMARY, "01-cluster", "02_link_bandwidth"),
+    "bandwidth_spark": ("spark", "01-cluster", "02_link_bandwidth"),
+    "compute": (PRIMARY, "01-cluster", "03_compute_rate"),
+    "bytes": (PRIMARY, "02-memory-wall", "01_bytes_per_parameter"),
+    "step": (PRIMARY, "02-memory-wall", "02_measure_step"),
+    "activations": (PRIMARY, "02-memory-wall", "03_activation_growth"),
+}
+
 LISTINGS = {
     "count_parameters": ("code/02-memory-wall/llama_shape.py", "count_parameters"),
     "record": ("code/02-memory-wall/02_measure_step.py", "record"),
     "timer": ("dts/__init__.py", ("class timer:", "self.ms = ")),
 }
+
+
+def output(machine: str, chapter: str, script: str, clip=None, args: str = "") -> str:
+    """The saved output of one script on one machine, as a terminal card."""
+    path = ROOT / "results" / MACHINES[machine][0] / chapter / f"{script}.txt"
+    if not path.exists():
+        raise SystemExit(f"missing output {path.relative_to(ROOT)}: run `make run` on that machine")
+    command = f"uv run python code/{chapter}/{script}.py{args}"
+    return terminal(command, path.read_text(), f"on the {MACHINES[machine][1]}", clip)
 
 
 def raw(html: str) -> str:
@@ -184,6 +203,8 @@ def main() -> None:
         (GEN / f"fig_{name}.html").write_text(raw(f'<div class="ias-figure">{fig.inline()}</div>'))
     for name, (fig, path, scope, steps, layout) in PANELS.items():
         (GEN / f"panel_{name}.html").write_text(raw(panel(figs[fig].inline(), path, scope, steps, layout)))
+    for name, spec in OUTPUTS.items():
+        (GEN / f"out_{name}.html").write_text(raw(output(*spec)))
     for name, (path, scope) in LISTINGS.items():
         (GEN / f"code_{name}.html").write_text(raw(listing(path, scope)))
     (GEN / "head.html").write_text(page_head())

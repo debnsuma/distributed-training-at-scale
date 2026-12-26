@@ -1,0 +1,10 @@
+model: 1.18 billion parameters, batch 4
+weights: 4.46 GB in both cases
+
+ tokens     32-bit     16-bit  difference
+    256    3.86 GB    4.93 GB    +1.07 GB
+    512    7.73 GB    7.65 GB    -0.08 GB
+   1024   15.34 GB   13.10 GB    -2.24 GB
+   2048   30.68 GB   23.90 GB    -6.78 GB
+
+What a forward pass adds grows with the sequence. The weights did not change at all.
