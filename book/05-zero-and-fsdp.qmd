@@ -1,0 +1,364 @@
+# Sharding the training state: ZeRO and FSDP {#sec-zero}
+
+::: lede
+Data parallelism gives every GPU a complete copy of the weights, the gradients and the optimizer state, so eight GPUs hold eight copies of the same numbers and can train a model no larger than one of them could alone. This chapter cuts that state into one share for each GPU, a stage at a time, and measures what every stage saves in memory and what it costs in communication.
+:::
+
+## Eight GPUs, eight copies
+
+Recall how data parallelism works. Every GPU holds the whole model. A batch is cut into [G]{.dG} slices, one for each of the [G]{.dG} GPUs, and each GPU runs the forward and backward pass on its own slice. The GPUs then average their gradients, every GPU applies the same update to its own copy of the weights, and the copies stay identical. The gain is speed: [G]{.dG} slices are processed in the time of one.
+
+Now look at what that arrangement does with memory. @sec-memory counted what training holds for every parameter with 32-bit numbers and the Adam optimizer: 4 bytes for the weight, 4 for its gradient and 8 for the two running averages that Adam keeps. Sixteen bytes in all. Under data parallelism, each GPU holds all sixteen.
+
+::: {#fig-c05-waste}
+{{< include _generated/fig_c05_waste.html >}}
+
+Four GPUs under data parallelism. The weights, gradients and optimizer state are the same numbers on every GPU. Only the activations differ, because each GPU works on a different batch.
+:::
+
+Take the model that defeated a single GPU in @sec-memory: 8 billion parameters, {{< var c05.big.s0 >}} GB of training state, on a GPU with 80 GB. Suppose we buy eight of those GPUs. Together they have 640 GB of memory, more than five times what the state needs. And the model still does not fit, because data parallelism asks each of the eight to hold all {{< var c05.big.s0 >}} GB by itself. Adding GPUs added speed. It added no room at all.
+
+Picture eight people revising one long reference work together. Each has a complete set of all the volumes on the desk, plus a complete set of notes on every page. Seven of those eight sets are there only so that nobody has to walk to a colleague's desk. If desk space is what the team is short of, the answer is obvious: keep one set between them, one eighth on each desk, and pass pages across when somebody needs them. The price is equally obvious. People now spend time passing pages.
+
+That is the whole idea of this chapter. It goes by the name **ZeRO**, for zero redundancy optimizer, and PyTorch ships it as **FSDP**, fully sharded data parallel. A **shard** is one GPU's share of something that has been cut into [G]{.dG} equal pieces. The questions worth asking are which of the three pieces of state can be cut up, when, and what each cut costs.
+
+One thing is left alone throughout: the activations. They are not copies. Each GPU computes them from its own slice of the batch, so no other GPU has them to share. ZeRO removes copies, and the activations were never copies.
+
+## When is each piece needed in full?
+
+The state can be shared out because a GPU does not need all of it all of the time. Take the three pieces in turn and ask when a GPU needs the whole of each.
+
+**The optimizer state** is needed only during the update, and the update treats every weight separately. Adam changes weight number 5 using the gradient of weight 5 and the two running averages of weight 5, and nothing else. So there is no reason for every GPU to update every weight. If GPU 0 updates the first share of the weights and GPU 1 the second, each needs the optimizer state for its own share only. A GPU never needs the optimizer state in full.
+
+**The gradients** are needed, in their averaged form, by exactly one consumer: the optimizer. If a GPU updates only its own share of the weights, the only part of the averaged gradient it will ever read is that same share. A GPU never needs the averaged gradient in full either.
+
+**The weights** are different. The forward and backward pass really do need them. But they need them one layer at a time: while layer 3 is running, the weights of layers 1, 2 and 4 to 22 are sitting idle. So a GPU needs the whole of *one layer's* weights at any moment, and never the whole model's.
+
+Each observation gives one stage of ZeRO. Stage 1 keeps only a share of the optimizer state on each GPU. Stage 2 does the same to the gradients as well. Stage 3 does it to the weights too.
+
+::: {#fig-c05-stages}
+{{< include _generated/fig_c05_stages.html >}}
+
+What one of 8 GPUs holds for every parameter, drawn to scale. Each stage turns one more piece of the state into a one-eighth share.
+:::
+
+The memory formulas can be read straight off @fig-c05-stages. With [G]{.dG} GPUs, in bytes for every parameter on each GPU:
+
+$$\begin{aligned}
+\text{stage 1} &= 4 + 4 + \frac{8}{\dG} \\[4pt]
+\text{stage 2} &= 4 + \frac{4}{\dG} + \frac{8}{\dG} \\[4pt]
+\text{stage 3} &= \frac{4}{\dG} + \frac{4}{\dG} + \frac{8}{\dG} = \frac{16}{\dG}
+\end{aligned}$$
+
+Try them with small numbers. A model with 8 weights, trained on 4 GPUs, makes each GPU hold 8 weights, 8 gradients and 16 numbers of optimizer state under data parallelism: 32 numbers. In stage 1 the optimizer state shrinks to a quarter, 4 numbers, and the GPU holds 20. In stage 2 the gradients shrink to 2, and it holds 14. In stage 3 the weights shrink to 2 as well, and it holds 8, a quarter of where it started. In bytes for every parameter that is 16, then 10, then 7, then 4.
+
+The function is as short as the idea:
+
+{{< include _generated/code_c05_bytes.html >}}
+
+{{< include _generated/out_c05_bytes.html >}}
+
+Two things stand out in the top half. Stage 1 can never do better than 8 bytes however many GPUs there are, because the weights and gradients are still held in full. Stage 3 is the only one that keeps shrinking: with 64 GPUs each holds a quarter of a byte for every parameter. The bottom half returns to the 8 billion parameter model on eight 80 GB GPUs. Under data parallelism it does not fit. Under stage 1 it does, with {{< var c05.big.s1 >}} GB of state and little left over for activations. Under stage 3 the state on each GPU is {{< var c05.big.s3 >}} GB, and most of the GPU is free for the batch.
+
+Nothing here is free, and the rest of the chapter is about the price. Every share that a GPU no longer holds must arrive over the links between GPUs at the moment it is needed.
+
+## Three collectives, on numbers small enough to read
+
+A **collective** is an operation that all the GPUs perform together on a vector that each of them holds. ZeRO is built from three of them, and the differences between the three are the differences between the stages, so it is worth seeing them on numbers before using them on a model.
+
+- **All-reduce.** Every GPU contributes a whole vector, and every GPU ends with the whole sum. This is what data parallelism uses to average gradients.
+- **Reduce-scatter.** Every GPU contributes a whole vector, and each GPU ends with *its own share* of the sum. The sum is computed, but no GPU receives all of it.
+- **All-gather.** Every GPU contributes its share, and every GPU ends with all the shares joined together.
+
+::: {#fig-c05-collectives}
+{{< include _generated/fig_c05_collectives.html >}}
+
+The three collectives on four GPUs. A reduce-scatter followed by an all-gather leaves every GPU with the whole sum, which is exactly what an all-reduce does in one call.
+:::
+
+The second script runs all three on four GPUs, each holding a vector of 8 numbers. GPU 0 starts with 1 to 8, GPU 1 with 10 to 80, GPU 2 with 100 to 800 and GPU 3 with 1000 to 8000, so that every digit of a sum shows which GPU it came from.
+
+{{< include _generated/out_c05_collectives_g4.html >}}
+
+Read the reduce-scatter block carefully, because it is the heart of stage 2. The sum of the first number across the four GPUs is 1111, and after the reduce-scatter it sits on GPU 0 and nowhere else. GPU 1 has the third and fourth sums and has never seen the first. Each GPU holds 2 numbers where an all-reduce would have left 8. The last block confirms the identity drawn in @fig-c05-collectives: gathering those shares gives back what the all-reduce produced, and the script stops with an error if it does not.
+
+That identity is also a statement about cost. An all-reduce has to do the work of both halves: combine everyone's numbers, then deliver the result to everyone. A reduce-scatter does only the first half and an all-gather only the second. The script times each of them on a vector of 1 GB, here with all eight GPUs.
+
+{{< include _generated/out_c05_collectives_g8.html >}}
+
+::: {#fig-c05-collective-ms}
+{{< include _generated/fig_c05_collective_ms.html >}}
+
+Time for each collective to process a 1 GB vector on 8 GPUs of the {{< var a100.name >}}.
+:::
+
+The times fit the picture. A reduce-scatter and an all-gather take about as long as each other, {{< var c05.g8.coll.reduce_scatter >}} and {{< var c05.g8.coll.all_gather >}} ms, and the all-reduce takes {{< var c05.g8.coll.all_reduce >}} ms, which is {{< var c05.g8.coll.ratio >}} times the other two added together. On this machine an all-reduce is a reduce-scatter followed by an all-gather in cost as well as in result. Keep that in mind as a unit of account: a reduce-scatter or an all-gather of the whole model is one model-sized transfer, and an all-reduce is two.
+
+The last line turns the all-gather into a rate. Each GPU has to send its share to seven others, {{< var c05.g8.coll.sent_gb >}} GB in all, and does so at {{< var c05.g8.coll.rate >}} GB per second. @sec-cluster measured {{< var a100.gpu_to_gpu >}} GB per second for a plain copy from one GPU to another. A collective is a busier affair than a copy, with every GPU sending and receiving at once, and it still moves data at a rate of the same order. These links are fast, and that fact colours every timing in the rest of the chapter.
+
+## Stage 1: each GPU updates its own share
+
+Start with the optimizer state, the largest of the three pieces and the easiest to cut up.
+
+Go back to the model with 8 weights on 4 GPUs, and number the weights 0 to 7. GPU 0 is put in charge of weights 0 and 1, GPU 1 of weights 2 and 3, and so on. Every GPU still holds all 8 weights and still computes all 8 gradients from its own batch, exactly as in data parallelism. The gradients are averaged with an all-reduce, exactly as in data parallelism. The change comes at the update. GPU 1 runs Adam on weights 2 and 3 only, so it keeps Adam's running averages for weights 2 and 3 only: 4 numbers of optimizer state in place of 16.
+
+This works because of a property of the optimizer that is easy to overlook. Here is the Adam update this chapter's code uses, written out by hand.
+
+{{< include _generated/code_c05_adam.html >}}
+
+Every line works on each position of the vectors separately. There is no sum over positions and no term that mixes one weight with another. So running this function on positions 2 and 3 of the four vectors gives exactly the values that running it on all 8 positions would have put in positions 2 and 3. A test in the repository checks this on the CPU by updating a vector whole and in shares and comparing the results.
+
+One problem remains. After the update, GPU 1 has new values for weights 2 and 3 and stale values for the other six, which were updated on other GPUs. The next forward pass needs all 8. So the step ends with an all-gather: every GPU contributes the share it has just updated and receives everyone else's.
+
+$$\text{stage 1, on each GPU} = 4 + 4 + \frac{8}{\dG} \text{ bytes for every parameter}$$
+
+What did that cost? Data parallelism does one all-reduce of the gradients in each step. Stage 1 as written here does that same all-reduce and then an all-gather of the weights on top. And there is something wasteful in the middle of it: the all-reduce delivered the whole averaged gradient to every GPU, and each GPU then read one share of it and ignored the rest.
+
+## Stage 2: each GPU keeps its share of the gradient
+
+That waste is the opening for stage 2. If a GPU will only ever read its own share of the averaged gradient, it should only ever receive that share. That is a reduce-scatter, the first half of an all-reduce.
+
+In the small example, GPU 1 computes its 8 gradients, hands them to a reduce-scatter, and gets back 2 numbers: the sums for weights 2 and 3. Its own 8 gradients can then be thrown away. It updates weights 2 and 3 and joins the all-gather as before.
+
+To save memory and not only communication, the reduce-scatter cannot wait until the backward pass is over, because by then the GPU would be holding the gradient of every layer. It has to happen as the backward pass goes along: as soon as the gradients of one layer are complete, they are reduced and scattered and the full copy is dropped. At no moment does the GPU hold the whole gradient of more than one layer.
+
+$$\text{stage 2, on each GPU} = 4 + \frac{4}{\dG} + \frac{8}{\dG} \text{ bytes for every parameter}$$
+
+The communication is now a reduce-scatter of the gradients and an all-gather of the weights. Those are the two halves of the all-reduce that data parallelism was already doing. Stage 2 therefore sends about the same amount of data in each step as plain data parallelism, and holds far less. This is the stage at which the memory saving comes nearest to being free. Libraries know this, and their stage 1 uses the reduce-scatter as well. It differs from their stage 2 only in holding on to the whole gradient until the backward pass has finished.
+
+## Stage 3: borrow the weights one layer at a time
+
+After stage 2 the weights are the only thing every GPU still holds in full, and with many GPUs they are nearly all of what is left. Stage 3 shares them out too. At rest, each GPU keeps one share of every layer's weights and nothing more.
+
+A layer cannot run on a fraction of its weights, so each layer is made whole just before it is used. When the forward pass reaches a layer, an all-gather assembles that layer's weights on every GPU. The layer runs. The moment it has finished, each GPU drops everything except its own share. Then the next layer does the same. The backward pass needs the weights of each layer once more, in reverse order, so each layer is gathered a second time, used, and released again.
+
+The piece of the model that is gathered and released in one go is called a **unit** in this chapter's code. A unit here is the embedding, one layer, or the output layer. The code lays the parameters of a unit end to end in one vector called `flat`, pads it so that it divides evenly, and cuts it into [G]{.dG} shares. Every parameter of the unit is a window onto its place in `flat`. Two small methods then do the returning and the borrowing.
+
+{{< include _generated/code_c05_unit.html >}}
+
+`release` shrinks the memory behind `flat` to nothing. The parameters still exist and still know their shapes, but there are no numbers behind them. `make_room` takes the memory back, and an all-gather then fills it with every GPU's share. Giving back the memory itself, and not merely dropping a variable that points at it, matters more than it looks. During a training step PyTorch keeps its own references to the weights, because the backward pass will need them. Had the code only dropped its own variable, those references would have kept every layer's full weights alive until the backward pass, and stage 3 would have saved nothing.
+
+With those two methods, a whole training step can be read from top to bottom. It is in two functions: `forward_backward`, and then `update`.
+
+::: {#fig-c05-step .column-page-right}
+{{< include _generated/panel_c05_step.html >}}
+
+One training step, beside the code that runs it. Blocks 1 to 3 repeat for every unit on the way forward. Blocks 4 to 6 repeat for every unit on the way back. Lines guarded by `stage == 3` run only in stage 3, so the same code runs the earlier stages without them.
+:::
+
+A detail of the code deserves a sentence, because it is what makes blocks 3 to 6 possible. A normal training loop asks PyTorch to run the whole backward pass in one call, which leaves no opportunity to do anything between layers. This step cuts the model's computation into one small piece per unit: each unit's input is detached from the unit before it, and the backward pass is then run one unit at a time, passing the gradient of each unit's input back to the unit before as `upstream`. A test checks that this gives the same gradients as an ordinary backward pass. Between two units the step is free to gather, release and reduce-scatter.
+
+The animation follows one layer through one step on four GPUs.
+
+::: {#fig-c05-zero3}
+{{< include _generated/anim_c05_zero3.html >}}
+
+ZeRO stage 3 for one layer. Each row of four squares is one layer's worth of weights, gradients or optimizer state, cut into quarters. Marigold marks what has just arrived over the links.
+:::
+
+Count what the links carried for this one layer: the weights on the way forward, the weights again on the way back, and the gradients. For the whole model that is two all-gathers and one reduce-scatter in every step, against stage 2's one all-gather and one reduce-scatter. Stage 3 sends about one and a half times as much as stage 2, and about one and a half times as much as plain data parallelism.
+
+$$\text{stage 3, on each GPU} = \frac{16}{\dG} \text{ bytes for every parameter}$$
+
+That is what a GPU holds at rest. While a unit runs, the GPU also holds that one unit's weights in full.
+
+## Measuring the stages
+
+Arithmetic is a claim until a GPU has confirmed it. The third script trains one model four ways, one after another, in the same processes: plain data parallelism, then stages 1, 2 and 3. The model has {{< var c05.model.millions >}} million parameters, small enough that all four fit comfortably and a run takes seconds, and each GPU gets a batch of {{< var c05.model.sequences >}} sequences of {{< var c05.model.tokens >}} tokens. Every run starts from the same weights and sees the same batches. Here it is on all eight GPUs.
+
+{{< include _generated/out_c05_stages_g8.html >}}
+
+The output has one block for each way of training, and each block answers three questions: how much does a GPU hold, how long does a step take, and are the weights the same as without sharding?
+
+**How much does a GPU hold?** The first line of each block is read at the moment the backward pass has just finished, when every gradient exists and no activation is left. That is the moment the arithmetic describes.
+
+| | Held by one GPU | Bytes per parameter | Arithmetic | Highest point of a step |
+|---|---:|---:|---:|---:|
+| Data parallelism | {{< var c05.g8.s0.held >}} GB | {{< var c05.g8.s0.per >}} | 16 | {{< var c05.g8.s0.peak >}} GB |
+| Stage 1 | {{< var c05.g8.s1.held >}} GB | {{< var c05.g8.s1.per >}} | 9 | {{< var c05.g8.s1.peak >}} GB |
+| Stage 2 | {{< var c05.g8.s2.held >}} GB | {{< var c05.g8.s2.per >}} | 5.5 | {{< var c05.g8.s2.peak >}} GB |
+| Stage 3 | {{< var c05.g8.s3.held >}} GB | {{< var c05.g8.s3.per >}} | 2 | {{< var c05.g8.s3.peak >}} GB |
+
+The formulas hold, to the second decimal place. Between data parallelism and stage 3 the state on a GPU falls by a factor of {{< var c05.g8.held_ratio >}}.
+
+::: {#fig-c05-memory}
+{{< include _generated/fig_c05_memory.html >}}
+
+Bytes per parameter held by one GPU when the backward pass has finished, measured on the {{< var a100.name >}}. The black line is 2 GPUs and the marigold line is 8.
+:::
+
+@fig-c05-memory adds the same run on 2 GPUs. With 2 GPUs a share is a half, so the stages save much less: the formulas give 12, 10 and 8 bytes, and the measured values are {{< var c05.g2.s1.per >}}, {{< var c05.g2.s2.per >}} and {{< var c05.g2.s3.per >}}. Sharding is a technique whose saving grows with the number of GPUs, and stage 3 is the only one whose saving keeps growing.
+
+Now look at the last column of the table, the highest point reached during a step, because it tells a more sobering story. From data parallelism to stage 3 the state fell by a factor of {{< var c05.g8.held_ratio >}}, and the peak fell by a factor of {{< var c05.g8.peak_ratio >}}. Stages 1 and 2 have almost the same peak as each other. Two things explain this. First, the activations are untouched: this batch needs about {{< var c05.g8.activations >}} GB of them on every GPU at every stage, and for a model this small that outweighs everything else. Second, as @sec-memory found, the peak comes at the start of the backward pass, when all the activations are still held and almost no gradient exists yet. Stage 2 shrinks the gradients, and at that moment there are hardly any gradients to shrink. Its saving is real, and it shows later in the step, not at the peak. Sharding the state lowers the floor of the memory curve. Where the ceiling is depends on the batch as well. A batch whose activations do not fit will not fit under any stage.
+
+**Are the weights the same?** Each block ends with the largest difference, over all {{< var c05.model.millions >}} million weights, between that run and plain data parallelism after {{< var c05.model.steps >}} steps. The script makes the GPU add numbers in a fixed order, so that two runs of the same program give identical weights, and it proves that by running data parallelism a second time: the difference is {{< var c05.g8.again >}}. For stage 1 it is {{< var c05.g8.s1.gap >}} as well. Stages 2 and 3 differ from data parallelism, by at most {{< var c05.g8.s2.gap >}} and {{< var c05.g8.s3.gap >}} in any weight and by about {{< var c05.g8.s2.typical >}} on average.
+
+That is not a bug, and it is worth understanding. Stage 1 averages gradients with the same all-reduce as data parallelism, so it adds the same eight numbers in the same order. Stages 2 and 3 use a reduce-scatter, which is free to add those eight numbers in a different order, and with 32-bit numbers a sum depends very slightly on the order of its terms. The difference in a gradient is in its last digit. Adam then magnifies it for the few weights whose gradient is almost zero, because Adam divides each gradient by its own typical size. With 2 GPUs there is only one way to add two numbers, and the same run reports a largest difference of {{< var c05.g2.s2.gap >}} for stage 2 and {{< var c05.g2.s3.gap >}} for stage 3. Sharding changes where the numbers live. It does not change the training.
+
+**How long does a step take?**
+
+::: {#fig-c05-step-time}
+{{< include _generated/fig_c05_step_time.html >}}
+
+Time of one training step on 8 GPUs of the {{< var a100.name >}}, for a model of {{< var c05.model.millions >}} million parameters.
+:::
+
+| | Step on 8 GPUs | What crosses the links in one step |
+|---|---:|---|
+| Data parallelism | {{< var c05.g8.s0.ms >}} ms | all-reduce of the gradients |
+| Stage 1 | {{< var c05.g8.s1.ms >}} ms | all-reduce of the gradients, all-gather of the weights |
+| Stage 2 | {{< var c05.g8.s2.ms >}} ms | reduce-scatter of the gradients, all-gather of the weights |
+| Stage 3 | {{< var c05.g8.s3.ms >}} ms | reduce-scatter of the gradients, all-gather of the weights twice |
+
+Most people expect this column to rise steadily from top to bottom. It does not, and the slowest row is the first.
+
+Compare data parallelism with stage 2. The timing of the collectives said they should communicate about equally, since a reduce-scatter and an all-gather together do the work of one all-reduce. Yet stage 2 is faster by {{< var c05.g8.dp_minus_s2 >}} ms. The reason has nothing to do with the links, and stage 1 gives it away: stage 1 communicates strictly more than data parallelism, an all-gather on top of the same all-reduce, and is still faster. The only thing it does less of is optimizer work. Under data parallelism every GPU runs Adam over all {{< var c05.model.millions >}} million weights, reading and writing three vectors the size of the model. In stages 1 to 3 each GPU runs Adam over one eighth of them. Sharding the optimizer state shares out the optimizer's *work* along with its memory, and for a step this short that work is visible. Stage 1 gets the same benefit and gives some of it back by paying for a full all-reduce where a reduce-scatter would do.
+
+Now compare stage 2 with stage 3, which is the comparison that the arithmetic of communication is about. Stage 3 is slower by {{< var c05.g8.s3_minus_s2 >}} ms. What it adds is one more all-gather of the weights in every step, {{< var c05.model.weights_gb >}} GB of them, and it pays for it in the least convenient way: not as one large transfer but as one small transfer for each unit, each of which must finish before that unit can run. At the rate measured for a 1 GB all-gather, {{< var c05.model.weights_gb >}} GB would take about {{< var c05.g8.coll.weights_ms >}} ms, which is the size of the gap that was measured.
+
+So on this machine the extra gather of stage 3 costs about two milliseconds in a step of thirty-odd. That is a statement about this machine as much as about ZeRO. @sec-cluster gave the rule: what matters is the ratio between how fast the GPUs compute and how fast the links move data. These GPUs are joined by links that move well over a hundred gigabytes a second. Put the same eight GPUs in eight separate servers joined by an ordinary network, a hundred times slower, and the three model-sized transfers of stage 3 would no longer be a few milliseconds. They would be most of the step.
+
+## Overlapping the gathers with computation
+
+Stage 3, as written so far, does one thing at a time. It gathers a unit, runs it, releases it, and only then asks for the next unit. While a gather is in flight the GPU computes nothing, and while the GPU computes the links are idle. @sec-cluster ended on the remark that communication costs nothing only when it overlaps with useful computing, and here is a clear chance to arrange that.
+
+The weights of the next unit do not depend on anything this unit computes. They are sitting in their shares on every GPU, ready to travel. So the gather for unit 2 can be started *before* unit 1 runs, and make its journey while unit 1 is computing. By the time unit 1 has finished, the weights of unit 2 have arrived, or nearly. This is called **prefetching**.
+
+The change to the code is small. `fetch` starts an all-gather and returns at once, without waiting for it. `gather`, the small function at the top of `forward_backward`, collects the fetch for the unit it needs and, when `overlap` is on, starts the fetch for the unit after it.
+
+{{< include _generated/code_c05_gather.html >}}
+
+`then` is the unit that will be needed after unit `i`: `i + 1` on the way forward and `i - 1` on the way back. The call `work.wait()` is what makes it safe. It lets the unit run only once its own weights are complete, while the fetch that was started a moment earlier for the following unit carries on in the background.
+
+There is a price in memory. With overlap, the full weights of two units are held at once: the one that is running and the one that is arriving.
+
+{{< include _generated/out_c05_overlap_g8.html >}}
+
+The fourth script trains under stage 2, under stage 3 as before, and under stage 3 with the gathers overlapped. On 8 GPUs the overlap takes the stage 3 step from {{< var c05.g8.overlap.plain >}} ms to {{< var c05.g8.overlap.lapped >}} ms, and the highest point of the step moves from {{< var c05.g8.overlap.plain_peak >}} GB to {{< var c05.g8.overlap.lapped_peak >}} GB. On 2 GPUs the step goes from {{< var c05.g2.overlap.plain >}} ms to {{< var c05.g2.overlap.lapped >}} ms.
+
+The gain is {{< var c05.g8.overlap.saved >}} ms on 8 GPUs, about {{< var c05.g8.overlap.percent >}} percent of the step. That is modest, and it could not be otherwise: overlap can only win back time that the gathers were costing, and on these links they were costing a couple of milliseconds. It is enough to bring stage 3 level with stage 2, which this run measured at {{< var c05.g8.overlap.s2 >}} ms. The second all-gather of stage 3 has not gone away. It has been hidden behind computation that had to happen anyway. The cost in memory is {{< var c05.g8.overlap.extra_mb >}} MB at the peak, the full weights of the one extra unit that is in flight.
+
+Library implementations of stage 3 overlap their communication in the same way, and can go further: gathers may be started more than one unit ahead, and the reduce-scatter of one unit's gradients can run while the unit before it is already in its backward pass.
+
+## The same idea, ready-made: FSDP
+
+Nobody writes the code above for a real training job, because PyTorch contains it. The feature is called FSDP, and its entry point is one function, `fully_shard`. Calling it on a module turns that module into what this chapter has called a unit. Each of its parameters is cut into [G]{.dG} shares and the GPU keeps one. Hooks are attached around the module: gather before its forward pass, release after it, gather again before its backward pass, then reduce-scatter the gradients and release. The optimizer is the ordinary one. It is handed the shares, so the state it creates is a share too, and no part of it needs to know that anything was cut up.
+
+The last script trains a larger model several ways. It has {{< var c05.large.billions >}} billion parameters, about the size of the model measured in @sec-memory, and {{< var c05.large.state_gb >}} GB of training state. Here is everything that differs between the runs.
+
+{{< include _generated/code_c05_fsdp.html >}}
+
+The first branch is plain data parallelism, PyTorch's `DistributedDataParallel`. The last three lines are FSDP as it is normally used: `fully_shard` is called on each unit, and once more on the whole model so that anything outside the units is covered. The two branches in between are variations that the following sections take in turn.
+
+{{< include _generated/out_c05_fsdp_g8.html >}}
+
+Start with the two plainest rows.
+
+| On 8 GPUs | State held | Bytes per parameter | Highest point | One step |
+|---|---:|---:|---:|---:|
+| Data parallelism | {{< var c05.g8.fsdp.ddp.held >}} GB | {{< var c05.g8.fsdp.ddp.per >}} | {{< var c05.g8.fsdp.ddp.peak >}} GB | {{< var c05.g8.fsdp.ddp.ms >}} ms |
+| FSDP | {{< var c05.g8.fsdp.fsdp.held >}} GB | {{< var c05.g8.fsdp.fsdp.per >}} | {{< var c05.g8.fsdp.fsdp.peak >}} GB | {{< var c05.g8.fsdp.fsdp.ms >}} ms |
+
+The first two columns are the chapter's arithmetic on a model ten times larger. Data parallelism holds {{< var c05.g8.fsdp.ddp.per >}} bytes for every parameter on each GPU, and FSDP holds {{< var c05.g8.fsdp.fsdp.per >}}: sixteen, and sixteen divided by eight.
+
+::: {#fig-c05-fsdp}
+{{< include _generated/fig_c05_fsdp_memory.html >}}
+
+The highest point of a training step on one GPU for the {{< var c05.large.billions >}} billion parameter model, under data parallelism (DP) and under FSDP.
+:::
+
+The highest point falls from {{< var c05.g8.fsdp.ddp.peak >}} GB to {{< var c05.g8.fsdp.fsdp.peak >}} GB, a factor of {{< var c05.g8.fsdp.peak_ratio >}} and not of 8, for the reason already met: about {{< var c05.g8.fsdp.activations >}} GB of that peak is activations, which FSDP does not touch.
+
+The last column repeats the surprise of the from-scratch run. FSDP sends about one and a half times what data parallelism sends, and its step on 8 GPUs is not slower: {{< var c05.g8.fsdp.fsdp.ms >}} ms against {{< var c05.g8.fsdp.ddp.ms >}} ms. The explanation is the same as before. Under data parallelism each GPU runs Adam over all {{< var c05.large.billions >}} billion parameters, and under FSDP over an eighth of them, and on links this fast the optimizer work saved is worth more than the extra gathers cost. On 2 GPUs, where a share is a half and less optimizer work is saved, the two steps take {{< var c05.g2.fsdp.fsdp.ms >}} and {{< var c05.g2.fsdp.ddp.ms >}} ms. Nobody should conclude from this that FSDP is free. The conclusion is narrower: inside one server with direct links between GPUs, its communication is a small part of the step.
+
+One line of the listing has a story of its own. `DistributedDataParallel` is given `gradient_as_bucket_view=True`. Without it, data parallelism in PyTorch copies every gradient into separate buffers for sending and keeps both copies, which can add up to 4 more bytes for every parameter. The flag makes the gradients live in the send buffers directly.
+
+On a machine with a single GPU there is nothing to share out, and every script from the second onward says so and stops:
+
+{{< include _generated/out_c05_spark.html >}}
+
+## How large should a unit be?
+
+`fully_shard` leaves one real decision to the user: which modules to call it on. That choice sets the size of the unit, and the size of the unit is a trade between memory and communication.
+
+A large unit means few, large gathers, which the links handle efficiently. It also means that a large slice of the model is held in full while the unit runs. The extreme is to call `fully_shard` once, on the whole model. Then the single unit is the model: one all-gather brings every weight onto every GPU before the forward pass, they stay until the backward pass has finished, and the full gradient exists on every GPU before one reduce-scatter cuts it up. At rest the GPU still holds only shares. At the peak it holds nearly everything data parallelism would, except the optimizer state.
+
+A small unit, such as a single matrix, holds very little extra at any moment and pays for it with a great many small collectives, each with its own fixed overhead and its own wait. One layer per unit is the usual middle, and it is what the from-scratch code used.
+
+| On 8 GPUs | Highest point | One step |
+|---|---:|---:|
+| FSDP, one unit per layer | {{< var c05.g8.fsdp.fsdp.peak >}} GB | {{< var c05.g8.fsdp.fsdp.ms >}} ms |
+| FSDP, one unit per layer, weights kept until the backward pass | {{< var c05.g8.fsdp.keep.peak >}} GB | {{< var c05.g8.fsdp.keep.ms >}} ms |
+| FSDP, the whole model as one unit | {{< var c05.g8.fsdp.whole.peak >}} GB | {{< var c05.g8.fsdp.whole.ms >}} ms |
+
+The middle row is a setting in between, `reshard_after_forward=False`. The units stay one layer each, but the weights gathered for the forward pass are kept until the backward pass has used them. That saves the second all-gather, so the communication is that of stage 2, and it raises the peak by {{< var c05.g8.fsdp.keep_extra >}} GB, close to the {{< var c05.large.weights_gb >}} GB of the full weights. With the whole model as one unit the peak is {{< var c05.g8.fsdp.whole.peak >}} GB.
+
+The peaks line up as the reasoning says: the smaller the slice of the model that is held in full, the lower the peak. The step times are less obvious. Keeping the weights is the fastest of the three, because it drops one all-gather in every step. Making the whole model one unit does not buy speed over one unit per layer, {{< var c05.g8.fsdp.whole.ms >}} ms against {{< var c05.g8.fsdp.fsdp.ms >}} ms on this machine, and costs the most memory by far. One unit per layer is the sensible default, and `reshard_after_forward=False` is the setting to reach for when there is memory to spare and the links are the bottleneck.
+
+## Two generations of FSDP
+
+PyTorch has shipped this idea twice, and both forms are in use, so it helps to recognise each by its behaviour.
+
+The older form wraps a module in a class. Inside the wrapper, all the parameters of a unit are joined end to end into one flat vector and the vector is cut into shares, exactly as the `Unit` class of this chapter does. The newer form is the `fully_shard` function used above. It leaves the module's class alone and cuts each parameter separately, along its first dimension, so that a matrix of 2,048 rows on 8 GPUs leaves 256 rows on each. What the optimizer and a checkpoint see is then a set of ordinary named parameters of smaller shape, and not an anonymous flat vector. That makes it possible to save a checkpoint as one file of shares for each GPU, without ever assembling the full model in one place, and to treat individual parameters differently, for instance freezing some. The newer form also releases memory at a fixed point in the step, where the older one left it to PyTorch's bookkeeping, which makes its peak more predictable. The mechanism underneath, gather and use and release and reduce-scatter, is identical in both, and so is the memory arithmetic of this chapter.
+
+The newer form describes the GPUs it runs on with an object called a **device mesh**: a grid that gives every GPU a position. For everything so far the grid has one row of [G]{.dG} GPUs. The next section gives it two.
+
+## Hybrid sharding: share within a group, copy across groups
+
+Sharding over all [G]{.dG} GPUs makes every gather touch every GPU. Inside one server, where every pair of GPUs has a fast direct link, that is fine. Across servers it is not, because the links between servers are much slower than the links inside one, and stage 3 sends the weights over them twice a step.
+
+**Hybrid sharding** is the compromise. Arrange the GPUs in groups, typically one group for each server. Inside a group the state is shared out, as in stage 3. Across groups it is copied, as in data parallelism: every group holds one complete model between its members. The all-gathers of the weights then stay inside a group, on the fast links. Only the gradients have to cross between groups, and they do so after they have been reduced to shares: a reduce-scatter inside the group, then an all-reduce of each share with the GPUs that hold the same share in the other groups. With groups of size $K$ a GPU holds 16 / $K$ bytes for every parameter in place of 16 / [G]{.dG}, so the method gives back some memory to buy cheaper communication.
+
+In the listing above, the mesh for this is the grid of 2 rows by [G]{.dG} / 2 columns, named `copies` and `shares`. All eight GPUs of this machine have the same fast links, so there is no slow boundary for hybrid sharding to avoid, and the measurement can only show its cost in memory:
+
+| On 8 GPUs | State held | Bytes per parameter | Highest point | One step |
+|---|---:|---:|---:|---:|
+| FSDP over all 8 | {{< var c05.g8.fsdp.fsdp.held >}} GB | {{< var c05.g8.fsdp.fsdp.per >}} | {{< var c05.g8.fsdp.fsdp.peak >}} GB | {{< var c05.g8.fsdp.fsdp.ms >}} ms |
+| Hybrid, 2 groups of 4 | {{< var c05.g8.fsdp.hybrid.held >}} GB | {{< var c05.g8.fsdp.hybrid.per >}} | {{< var c05.g8.fsdp.hybrid.peak >}} GB | {{< var c05.g8.fsdp.hybrid.ms >}} ms |
+
+Each GPU now holds a quarter of the state, {{< var c05.g8.fsdp.hybrid.per >}} bytes for every parameter, where full sharding held an eighth. The benefit, gathers that never leave a server, needs more than one server to show, and is not measured here.
+
+## Further along the same road
+
+Three more ideas extend ZeRO in directions this machine cannot usefully measure. None of them is measured in this chapter. They are worth knowing by what they do.
+
+**Offloading to the host.** The optimizer state is the largest piece and the least often touched: it is read and written once per step. So it can be moved out of GPU memory altogether, into the main memory of the host, with the optimizer step run on the processor. The GPU then holds weights, gradients and activations only. The price is the slow path of @sec-cluster, taken twice in every step: gradients go down to the host and updated weights come back, at about {{< var a100.gpu_to_host >}} GB per second on this machine and not {{< var a100.gpu_to_gpu >}}, and the processor is far slower than a GPU at the arithmetic of the update. The same idea can be pushed one level further, to fast disks, for models that exceed even the host's memory. It trades a great deal of speed for the ability to train at all, and is what one reaches for when there are too few GPUs, not too many.
+
+**Smaller messages.** The weights that stage 3 gathers are needed only briefly, for one forward or one backward pass. They can be squeezed to fewer bits for the journey and expanded on arrival, cutting the bytes on the wire at the cost of a little precision in the gathered copy. The stored shares stay exact.
+
+**A second copy, kept on purpose.** The second all-gather of stage 3, the one before the backward pass, fetches exactly what the first one fetched. Hybrid sharding avoids sending it across servers. Another way is for each server to keep one full copy of the weights between its own GPUs, alongside the global shares, so that the backward gather is served from inside the server. Like `reshard_after_forward=False`, it spends memory to save a transfer, and it is a reminder that the stages are not three fixed products. They are points on a line between holding everything and holding a share, and an implementation can stand anywhere on it.
+
+## Which stage to use
+
+The measurements suggest a simple order of preference. If the model and a useful batch fit under plain data parallelism, there is no memory problem to solve, although sharing out the optimizer state is still worth a look for its cheaper optimizer step. If they do not fit, stage 2 is the first thing to try: it removes most of the gradients and optimizer state for about the communication that data parallelism already pays. Stage 3, which in PyTorch means FSDP, is for when the weights themselves are the problem, and it is the only stage whose memory keeps falling as GPUs are added. Its extra all-gather is cheap on fast links and expensive on slow ones, so on a cluster of many servers the choice between stage 2, stage 3 and hybrid sharding is really a question about the network.
+
+None of the stages helps with activations. A model whose activations do not fit for even one sequence needs a different kind of method, one that splits the computation itself across GPUs and not only the state.
+
+## Check yourself
+
+Decide on an answer before opening each one.
+
+::: {.callout-note collapse="true" title="With 8 GPUs, how many bytes per parameter does one GPU hold under stage 1, stage 2 and stage 3?"}
+Stage 1: 4 for the weights, 4 for the gradients and 8 / 8 = 1 for the optimizer state, so 9. Stage 2: 4 + 0.5 + 1 = 5.5. Stage 3: 16 / 8 = 2. Plain data parallelism holds 16.
+:::
+
+::: {.callout-note collapse="true" title="Why can each GPU run the optimizer on its own share of the weights without changing the result?"}
+Adam treats every weight separately. The update of a weight uses that weight's gradient and that weight's two running averages and nothing else, so updating a slice gives exactly that slice of the full update.
+:::
+
+::: {.callout-note collapse="true" title="Stage 3 holds the least. Why is it not always the right choice?"}
+It gathers every layer's weights twice in each step, once for the forward pass and once for the backward pass, so it sends about one and a half times as much data as stage 2. If the model fits under stage 2, stage 2 gives a faster step.
+:::
+
+::: {.callout-note collapse="true" title="Find the flaw: ZeRO stage 3 on 8 GPUs lets each GPU use one eighth of the memory that data parallelism needs."}
+One eighth of the state, not of the memory. The activations are untouched, because each GPU computes them from its own batch. On top of its share, a GPU also holds the full weights of whichever unit is running at that moment. The measured peak is therefore well above one eighth.
+:::
+
+## What to remember
+
+- Data parallelism holds the same 16 bytes per parameter on every GPU. Adding GPUs adds speed and no room.
+- ZeRO shares that state out in three stages: the optimizer state, then the gradients, then the weights. On each of [G]{.dG} GPUs the state falls from 16 bytes per parameter to 4 + 4 + 8 / [G]{.dG}, then 4 + 12 / [G]{.dG}, then 16 / [G]{.dG}.
+- It works because Adam updates each weight separately, so a GPU can own a share of the weights and need only that share of the gradient and of the optimizer state.
+- Stage 2 swaps the all-reduce of data parallelism for its two halves, a reduce-scatter and an all-gather. Stage 3 adds a second all-gather in every step, layer by layer, and that is why its step is slower.
+- Activations are never shared out, and a unit's weights are held in full while it runs. Peak memory falls by less than the state does.
+- PyTorch's FSDP is stage 3: wrap each layer, and it gathers, releases and reduce-scatters around the layer's forward and backward pass.

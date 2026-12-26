@@ -18,6 +18,7 @@ book:
     - index.qmd
     - 01-cluster.qmd
     - 02-memory-wall.qmd
+    - 05-zero-and-fsdp.qmd
     - 06-tensor-parallelism.qmd
     - 07-sequence-parallelism.qmd
 
