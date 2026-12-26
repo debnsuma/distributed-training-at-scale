@@ -29,6 +29,7 @@ book:
     - 11-trading-time-for-memory.qmd
     - 12-combining-parallelism.qmd
     - 13-checkpoints-and-failures.qmd
+    - 14-scaling-efficiency.qmd
 
 format:
   html:

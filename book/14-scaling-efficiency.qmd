@@ -1,0 +1,335 @@
+# Is it scaling? {#sec-scaling}
+
+::: lede
+A training job that runs on eight GPUs is faster than the same job on one. That says almost nothing. This chapter is about the questions that do say something: how much faster, how much of the hardware is doing useful arithmetic, where the rest of the time goes, and whether the answer is still the right one. Each has a number, and each number is measured here on a real training step.
+:::
+
+## Faster is not an answer
+
+Suppose a colleague tells you their job now runs on eight GPUs and is "much faster". Eight GPUs cost eight times as much to rent as one. If the job trains 7.8 times as fast, that is money well spent. If it trains 4.8 times as fast, more than three of the eight GPUs are, in effect, paid for and switched off. Both jobs are "much faster". Only one of them is in good health.
+
+A distributed job gives no sign of which kind it is. All eight GPUs report that they are busy, the loss goes down, and nothing crashes. A job can run for weeks at 60 per cent of what the machine could do, and the only way anyone finds out is by measuring. There are four questions to ask, in this order.
+
+1. **How much of one GPU does the job use?** If a single GPU is half idle, adding seven more multiplies the waste by eight.
+2. **How much faster is it on [G]{.dG} GPUs than on one?** This has two different honest answers, depending on what is held fixed.
+3. **Where does the time of a step go?** Computing, communicating, fetching data, or waiting.
+4. **Is the result still correct?** A fast job that computes the wrong gradient is the worst outcome of all.
+
+The job measured throughout is deliberately plain: a language model with {{< var c14.params_m >}} million parameters ([D]{.dD} = {{< var c14.width >}}, [L]{.dL} = {{< var c14.layers >}} layers, the same layout as the model of @sec-memory at a smaller size), trained on batches of {{< var c14.sequences >}} sequences of {{< var c14.tokens >}} tokens, with 16-bit arithmetic. Its weights are random and so are its tokens, because speed depends on the shapes of the tensors and not on what they contain.
+
+## How much arithmetic does a step need?
+
+First, how much work does a step contain, in a unit that does not depend on any machine? That unit is the **FLOP**, one floating-point operation: a single multiplication or addition of two numbers. @sec-cluster counted them for one matrix multiplication. Here the same counting is done for a whole model.
+
+Start small. A layer with a weight matrix of 3 rows and 2 columns turns 2 numbers into 3. Each of the 3 outputs is a sum of 2 products, so the layer performs $3 * 2$ multiplications and about as many additions: 12 operations. In general, pushing one token through a matrix of $m$ by $n$ numbers costs
+
+$$\text{FLOPs for one token through one matrix} = 2 * m * n$$
+
+That is twice the number of weights in the matrix. Now walk one token through the model and add up every matrix it meets. In each of the [L]{.dL} layers there are four attention matrices of [D]{.dD} by [D]{.dD} and three feed-forward matrices of [D]{.dD} by $F$. Attention also compares the token with the [S]{.dS} tokens of its sequence and then mixes [S]{.dS} vectors together, which costs about $4 * \dS * \dD$. At the very end, the output layer produces one score for each of the [V]{.dV} words in the vocabulary.
+
+{{< include _generated/code_c14_flops.html >}}
+
+::: {#fig-c14-flops}
+{{< include _generated/fig_c14_flops.html >}}
+
+The arithmetic for one token, to scale. Most of it is in the feed-forward matrices. A training step costs three times the forward pass.
+:::
+
+For this model the forward pass comes to {{< var c14.forward_m >}} million operations for every token. Training needs more than the forward pass, because the backward pass has to do two things at each matrix: pass the error back to the layer before it, and work out the gradient of the matrix itself. Each of those costs about as much as the forward pass did, so the backward pass costs twice the forward pass and a full training step costs three times:
+
+$$\text{FLOPs to train on one token} = 3 * \text{forward FLOPs for one token}$$
+
+Here that is {{< var c14.train_g >}} billion operations (GFLOP) for each token. There is a well-known shortcut: since a matrix costs twice its weights in the forward pass and three times that in training, a model with [P]{.dP} parameters costs about $6 * \dP$ operations for each token. For this model the shortcut gives {{< var c14.rule_g >}} GFLOP, close to the careful count. It leaves out the attention scores, so the count from the shape is the one to trust when sequences are long.
+
+A batch of {{< var c14.sequences >}} sequences of {{< var c14.tokens >}} tokens holds {{< var c14.tokens_per_step >}} tokens, so one training step is about {{< var c14.step_tflop >}} trillion operations. That number belongs to the model and the batch. It would be the same on any machine.
+
+## How much of the GPU is doing that arithmetic?
+
+Now bring in the machine. Time the step, and the tokens it processes each second follow. Multiply by the FLOPs each token needs to get the rate of arithmetic the model asked for, divide by the rate the GPU is capable of, and the result is the **model FLOPs utilisation**, or MFU:
+
+$$\text{MFU} = \frac{\text{tokens per second} * \text{FLOPs for one token}}{\text{FLOPs per second the GPUs can deliver}}$$
+
+The top of the fraction is counted from the shape of the model, so a slow implementation that wastes operations gets no credit for them. The bottom is the compute rate of @sec-cluster, the speed of one large matrix multiplication, which the script measures again for itself. Tokens per second on its own means nothing unless you already know what a good figure is for that model on that GPU. MFU is a ratio with a known ceiling, and it lets a small model on one GPU be compared with a large one on a thousand.
+
+{{< include _generated/out_c14_mfu.html >}}
+
+Leave the three timings in the middle for the next section and read the last two lines. In 16-bit numbers the GPU processes {{< var c14.a100.bf16.rate >}} tokens each second, which is {{< var c14.a100.bf16.used >}} TFLOP per second of useful arithmetic on a GPU that can deliver {{< var c14.a100.bf16.peak >}}. The MFU is {{< var c14.a100.bf16.mfu >}} per cent.
+
+::: {#fig-c14-mfu}
+{{< include _generated/fig_c14_mfu.html >}}
+
+Useful arithmetic (marigold) against what the GPU can deliver in the same number format, on one GPU of the {{< var a100.name >}}.
+:::
+
+Is {{< var c14.a100.bf16.mfu >}} per cent poor? It sounds it, but there is no bug. A training step is not one enormous matrix multiplication, which is the only thing the peak rate measures. Between the multiplications the GPU normalises vectors, applies the attention weighting, computes the loss over {{< var c14.vocab >}} words for every token, and updates {{< var c14.params_m >}} million weights in the optimizer. None of that counts as model FLOPs, and all of it takes time. Well-tuned training of large models usually lands between 30 and 60 per cent. A figure far below that range is the signal that something other than the model is using the GPU's time.
+
+Now the 32-bit line, which looks like a contradiction. Its MFU is {{< var c14.a100.fp32.mfu >}} per cent, far better, and yet it trains only {{< var c14.a100.fp32.rate >}} tokens each second, roughly {{< var c14.a100.speed_ratio >}} times slower. Both statements are true. MFU is measured against what the GPU can deliver *in that number format*, and @sec-cluster showed that this GPU is many times slower at 32-bit multiplication. The 32-bit run uses nearly all of a small budget, and the 16-bit run a smaller share of a budget that is far larger, as @fig-c14-mfu shows. MFU tells you how well a given setup is used, and never which setup to choose. For that, tokens per second decides.
+
+The same script on the {{< var spark.name >}} gives the other machine's figures.
+
+| | {{< var a100.name >}}, one GPU | {{< var spark.name >}} |
+|---|---:|---:|
+| Tokens per second, 16-bit | {{< var c14.a100.bf16.rate >}} | {{< var c14.spark.bf16.rate >}} |
+| MFU, 16-bit | {{< var c14.a100.bf16.mfu >}} % | {{< var c14.spark.bf16.mfu >}} % |
+| MFU, 32-bit | {{< var c14.a100.fp32.mfu >}} % | {{< var c14.spark.fp32.mfu >}} % |
+
+The speeds are far apart, as two such different machines should be. MFU puts them on one scale, and the pattern repeats: on both, the 32-bit run uses a larger share of a much smaller budget. It also shows something the speeds alone would not: this model draws a smaller share of the {{< var spark.name >}}'s 16-bit peak than of the {{< var a100.name >}}'s, so there is more left on the table on that machine.
+
+## Timing a step without fooling yourself
+
+Every number in this chapter rests on timing a training step, and that is easier to get wrong than right. The first script times the same step three ways to show the size of the two usual mistakes. Look again at the middle of its output.
+
+**Starting the clock on the first step.** The first steps of any program pay costs that never come back: libraries are loaded, memory is claimed from the GPU for the first time, and the fastest routine for each operation is chosen. Including them gave {{< var c14.a100.cold >}} tokens per second, about {{< var c14.a100.cold_pct >}} per cent below the truth. The cure is to run a few **warm-up** steps and throw their timings away.
+
+**Reading the clock without waiting.** As @sec-cluster explained, a call to the GPU returns when the work has been queued, not when it has been done. Timing one step without waiting for the GPU gave {{< var c14.a100.no_wait >}} tokens per second, about {{< var c14.a100.no_wait_times >}} times the true rate. This mistake is the dangerous one, because it flatters. The cure is in the `now()` function that every script in this chapter starts with: wait for the GPU, then read the clock.
+
+**The careful way** is the function below. It warms up, waits before every reading, and times each step separately so that the spread can be seen.
+
+{{< include _generated/code_c14_measure.html >}}
+
+Three more habits complete the list.
+
+- **Report the middle, and look at the spread.** The script reports the median step, with the fastest and slowest beside it: {{< var c14.a100.bf16.fastest >}} and {{< var c14.a100.bf16.slowest >}} ms here. A wide range would mean something else is competing for the machine, and the benchmark should be repeated.
+- **Pin each process to its own GPU.** Each process in this chapter claims exactly one GPU by its number. Two processes on one GPU measure a different job.
+- **Keep the machine to yourself.** Another job on the same GPUs changes the answer. Every run in this chapter held a lock that kept other work off the GPUs.
+
+## Two honest ways to add GPUs
+
+Give the job more GPUs, and there is at once a choice to make. It is the source of most confusion about scaling.
+
+Think of a kitchen in which one cook prepares dinner for eight guests in two hours. Hire seven more cooks, and you might hope for two different things: that the same dinner is ready in fifteen minutes, or that in the same two hours the kitchen serves sixty-four guests. The first is fixed work done faster. The second is more work in the same time. A kitchen can be excellent at the second and hopeless at the first: eight cooks get in each other's way over a single pot, and work happily on eight separate ones.
+
+The two kinds of scaling are named for this.
+
+- **Strong scaling** keeps the work fixed. The batch stays at {{< var c14.sequences >}} sequences, and with [G]{.dG} GPUs each one gets one part in [G]{.dG} of them. The hope is that a step takes $1 / \dG$ of the time.
+- **Weak scaling** keeps the work on each GPU fixed. Every GPU gets the full {{< var c14.sequences >}} sequences, so the step processes [G]{.dG} times as many tokens. The hope is that a step takes the *same* time as before.
+
+Both are measured the same way. Let the rate be tokens per second for all GPUs together. Then
+
+$$\text{speed-up} = \frac{\text{rate on } \dG \text{ GPUs}}{\text{rate on one GPU}} \qquad \text{efficiency} = \frac{\text{speed-up}}{\dG}$$
+
+A perfect job has a speed-up of [G]{.dG} and an efficiency of 100 per cent. Efficiency is the number to quote, because it reads directly as money: at 60 per cent, 40 pence of every pound spent on GPUs buys nothing.
+
+Whoever reports a scaling result must say which kind it is. A weak-scaling efficiency quoted as if it were a strong one is the commonest way that a mediocre result is made to look excellent.
+
+::: {#fig-c14-modes}
+{{< include _generated/anim_c14_modes.html >}}
+
+The two ways to scale, with the rates measured on the {{< var a100.name >}}. On the left the batch is cut into ever thinner slices. On the right every GPU keeps a full batch.
+:::
+
+## The step being measured
+
+The job that scales is the simplest distributed training there is, the data-parallel step that the chapter on data parallelism builds: every GPU holds a full copy of the model, computes the gradient of its own share of the batch, and then the GPUs average their gradients so that all of them apply the same update. Here it is written out by hand, with the clock read around each part.
+
+{{< include _generated/code_c14_scaling_step.html >}}
+
+The gradients of all the model's tensors are made to live in one long buffer, `flat`, of [P]{.dP} numbers. Averaging them is then a single **all-reduce**, the collective operation that leaves every GPU holding the sum of what all of them held, followed by a division by [G]{.dG}. The clock is read four times, so that the step splits into three parts: forward and backward, the all-reduce, and the optimizer.
+
+The script is started once, with one process for each GPU, and runs the step on the first one, two, four and eight GPUs in turn while the rest sit idle, first in the strong arrangement and then in the weak one. All the counts therefore see the same machine in the same state.
+
+## What the machine says
+
+{{< include _generated/out_c14_scaling.html >}}
+
+::: {#fig-c14-speedup}
+{{< include _generated/fig_c14_speedup.html >}}
+
+Speed-up over one GPU, measured on the {{< var a100.name >}}. The dashed line is the ideal.
+:::
+
+Read the weak rows first. With eight GPUs the step takes {{< var c14.weak.g8.step_ms >}} ms against {{< var c14.weak.g1.step_ms >}} ms on one, and processes eight times the tokens. The speed-up is {{< var c14.weak.g8.speedup >}} and the efficiency {{< var c14.weak.g8.eff >}} per cent. By this measure the job scales almost perfectly.
+
+Now the strong rows, for *the same code on the same machine*. With eight GPUs the speed-up is {{< var c14.strong.g8.speedup >}}, an efficiency of {{< var c14.strong.g8.eff >}} per cent. About {{< var c14.lost_gpus >}} of the eight GPUs have gone missing. The MFU column tells the same story from the hardware's side: each GPU did useful arithmetic at {{< var c14.strong.g1.mfu >}} per cent of its capacity when it worked alone, and at {{< var c14.strong.g8.mfu >}} per cent as one of eight.
+
+Where did the time go? The second line of each row answers. With eight GPUs the all-reduce takes {{< var c14.strong.g8.all_reduce_ms >}} ms and the optimizer {{< var c14.strong.g8.update_ms >}} ms. Look up the rows: the optimizer takes the same time in every one, and the all-reduce, once there is another GPU to exchange with, grows only slowly as more join. Neither cares how large the batch is. The all-reduce moves [P]{.dP} numbers and the optimizer updates [P]{.dP} weights, whether each GPU saw {{< var c14.strong.g1.per_gpu >}} sequences or {{< var c14.strong.g8.per_gpu >}}.
+
+::: {#fig-c14-stack}
+{{< include _generated/fig_c14_stack.html >}}
+
+The strong-scaling step at each GPU count, to scale. The dashed mark is where the step would end if all of it had divided by the number of GPUs.
+:::
+
+@fig-c14-stack shows the mechanism. The white part, forward and backward, is the only part that depends on the batch, and it shrinks from {{< var c14.strong.g1.fb_ms >}} ms on one GPU to {{< var c14.strong.g8.fb_ms >}} ms on eight. The other two parts do not shrink at all. On one GPU they were {{< var c14.strong.g1.fixed_pct >}} per cent of the step and easy to overlook. On eight they are {{< var c14.strong.g8.fixed_pct >}} per cent of it.
+
+Look closely at the white part too, because it hides a third fixed cost. Had it divided perfectly, it would take {{< var c14.fb_ideal_ms >}} ms on eight GPUs, and it takes {{< var c14.strong.g8.fb_ms >}}. A pass over a batch one eighth the size is not one eighth the work. Some of what a pass does follows the size of the model and not the size of the batch: under mixed precision each layer makes a 16-bit copy of its weights every time it runs, as @sec-memory found, the backward pass writes a gradient for every one of the [P]{.dP} weights however few sequences produced it, and each of the thousands of small operations in a pass costs a little to start. Solving the one-GPU and eight-GPU figures for the part that does not divide gives about {{< var c14.fb_fixed_ms >}} ms.
+
+So there are three fixed costs, and the surprise is their order. Asked why a distributed job scales badly, nearly everyone answers "communication". Here the all-reduce is the *smallest* of the three. The other two are plain, local work on each GPU that happens to follow the model and not the batch. No amount of network tuning would touch them.
+
+## The part that does not shrink
+
+Take a job that needs 100 seconds on one GPU, of which 10 are spent on things that more GPUs do not speed up, while the other 90 divide perfectly. On eight GPUs the job takes $10 + 90 / 8 = 21.25$ seconds, a speed-up of 4.7 and not 8. On eighty GPUs it takes 11.1 seconds, a speed-up of 9. It can never take less than the 10 seconds, so the speed-up can never pass 10. A tenth of the job, left undivided, caps the whole thing at ten times.
+
+Call the undivided share the **serial fraction**, $s$. The same reasoning with letters gives the speed-up when the work is fixed:
+
+$$\text{speed-up at fixed work} = \frac{1}{s + (1 - s) / \dG}$$
+
+As [G]{.dG} grows the second term vanishes and the speed-up approaches $1 / s$, however many GPUs are added.
+
+The formula can be run backwards, and this is the useful direction. Measure a speed-up, and solve for the $s$ that would explain it:
+
+$$s = \frac{1 / \text{speed-up} - 1 / \dG}{1 - 1 / \dG}$$
+
+{{< include _generated/code_c14_laws.html >}}
+
+This is a better summary of a scaling experiment than efficiency, because it does not depend on how many GPUs were used to measure it, and so it makes a prediction that can be checked. The script does that at the bottom of its output. From the two-GPU run alone, the serial fraction of this job is {{< var c14.serial_pct >}} per cent. That predicts a speed-up of {{< var c14.strong.g8.predicted >}} on eight GPUs. The measured value is {{< var c14.strong.g8.speedup >}}.
+
+| GPUs | Measured speed-up | Predicted from the 2-GPU run | Serial fraction implied |
+|---:|---:|---:|---:|
+| 2 | {{< var c14.strong.g2.speedup >}} | {{< var c14.strong.g2.predicted >}} | {{< var c14.strong.g2.serial >}} % |
+| 4 | {{< var c14.strong.g4.speedup >}} | {{< var c14.strong.g4.predicted >}} | {{< var c14.strong.g4.serial >}} % |
+| 8 | {{< var c14.strong.g8.speedup >}} | {{< var c14.strong.g8.predicted >}} | {{< var c14.strong.g8.serial >}} % |
+
+A cheap experiment on two GPUs forecast the result on eight to within a few per cent, and it forecasts more: with this batch, this job will never run more than {{< var c14.ceiling >}} times faster than one GPU, on a machine of any size. That is worth knowing before renting sixty-four of them.
+
+The last column is a diagnostic in its own right. If the serial fraction stays level as GPUs are added, the lost time is a fixed cost, as it is here. If it *climbs*, something is getting worse with every GPU: a collective whose cost grows with the number of participants, or a slower link that only the larger group has to cross.
+
+The serial fraction can also be checked against the stopwatch. {{< var c14.serial_pct >}} per cent of the one-GPU step of {{< var c14.strong.g1.step_ms >}} ms is {{< var c14.serial_ms >}} ms. The clocks inside the step found three fixed costs on eight GPUs: {{< var c14.strong.g8.all_reduce_ms >}} ms of all-reduce, {{< var c14.strong.g8.update_ms >}} ms of optimizer, and about {{< var c14.fb_fixed_ms >}} ms inside the forward and backward pass. Together that is {{< var c14.fixed_total_ms >}} ms. The two figures were arrived at separately, one from a single speed-up and the other from timers inside the step, and they land within a few milliseconds of each other.
+
+**Why weak scaling looked so much better.** In the weak runs every GPU does exactly what the single GPU did, full batch, optimizer and all. The only thing added is the all-reduce, and the step grows from {{< var c14.weak.g1.step_ms >}} ms to just {{< var c14.weak.g8.step_ms >}} ms. A few milliseconds added to a step that long is a small share. When the work grows with the machine, the law takes a different form. If $s$ is the share of each step that the extra GPUs do not help with, then
+
+$$\text{speed-up at grown work} = \dG - s * (\dG - 1)$$
+
+There is no ceiling in this one: it keeps climbing in a straight line, losing only a sliver of each extra GPU. For the weak runs here, $s$ works out to {{< var c14.weak_serial_pct >}} per cent.
+
+Both laws describe the same machine and the same code. If the batch is already as large as is useful and the aim is to finish sooner, the strong numbers are the truth and the ceiling is real. If the aim is to train on more data in each step, the weak numbers apply, with a caution: a step on {{< var c14.weak_batch >}} sequences gives a better gradient than a step on {{< var c14.sequences >}}, but not eight times better, so not all of the weak-scaling gain in tokens per second turns into reaching a given loss sooner.
+
+## Where a step's time goes
+
+The scaling table said how much time was lost. To decide what to fix, the time has to be given a name. Every moment of a step on every GPU falls into one of four kinds.
+
+- **Compute**: the GPU is doing the arithmetic of the model or the optimizer.
+- **Communication**: the GPU is exchanging data with the others.
+- **Data**: the GPU is waiting for its batch to be prepared and delivered.
+- **Waiting**: the GPU has finished its part and is idle until another GPU catches up.
+
+The first three can be timed by one process on its own. The fourth is hidden. When a GPU calls the all-reduce and finds that a neighbour is not ready, it waits *inside* the call, and its own clock cannot tell waiting from communicating.
+
+Separating them takes one extra idea. Every process records the moment its gradient is ready, and the all-reduce cannot begin until the *last* GPU is ready. So after the run the processes compare notes: for each step, take the latest ready time across all GPUs. What a GPU spent between its own ready time and that latest one was waiting. Everything after it was communication.
+
+::: {#fig-c14-step .column-page-right}
+{{< include _generated/panel_c14_step.html >}}
+
+One step with the clock read five times. The two `sleep` lines exist only to make a loader or a GPU slow on purpose.
+:::
+
+{{< include _generated/code_c14_split.html >}}
+
+Finding the latest ready time is itself an all-reduce, taking the maximum. It works because all the processes run on one machine and read the same clock. Across several machines the clocks would first have to be brought into agreement.
+
+The script runs the eight-GPU strong-scaling step, {{< var c14.where_per_gpu >}} sequences on each GPU, three times: as it is, with every GPU's data loader held back by {{< var c14.slow_ms >}} ms, as when the processors cannot prepare batches fast enough, and with a single GPU held back by {{< var c14.slow_ms >}} ms in each step, as when one GPU is shared or throttled by heat.
+
+{{< include _generated/out_c14_where.html >}}
+
+::: {#fig-c14-parts}
+{{< include _generated/fig_c14_parts.html >}}
+
+The three runs to one scale, averaged over the eight GPUs.
+:::
+
+**The healthy run** is the baseline: compute and a slice of communication, with almost no data time and almost no waiting.
+
+**The slow loader** adds its {{< var c14.slow_ms >}} ms to every GPU, and all of it lands in the data part, which is now {{< var c14.runs.loader.data_pct >}} per cent of the step. The throughput falls to {{< var c14.runs.loader.rate >}} tokens per second. The important thing is what did *not* change: forward, backward, all-reduce and optimizer take the time they took before. A job like this is **data-bound**. Faster GPUs, or more of them, would change nothing. The fix lies on the host: more loader processes, or data prepared and tokenised before training instead of during it.
+
+**The one slow GPU** is the most instructive. Only one of the eight was held back, yet the step is {{< var c14.slow_extra_ms >}} ms longer for all of them and the whole job drops to {{< var c14.runs.slow.rate >}} tokens per second, about what it managed when all eight loaders were slow. The breakdown shows why. The other seven GPUs finish on time and then sit in the waiting part. Averaged over eight GPUs, seven of which wait {{< var c14.slow_ms >}} ms and one of which does not wait at all, the expected figure is about {{< var c14.wait_expected >}} ms, and {{< var c14.runs.slow.waiting >}} ms is what the stamps report.
+
+::: {#fig-c14-wait}
+{{< include _generated/anim_c14_wait.html >}}
+
+One step on four GPUs when the last is slower than the rest. The widths follow the measured run.
+:::
+
+This is the rule that governs every synchronous distributed job: **a step lasts as long as its slowest participant needs.** Seven fast GPUs and one slow one make eight slow GPUs, which is why training clusters are built from identical parts. And without the split between waiting and communication, this run would have been misread: a single timer around the all-reduce would have reported that communication had become several times slower. The network was innocent.
+
+## What a profiler adds
+
+Timers change the program they measure. Each `now()` makes the process wait for the GPU, which forces the parts of the step to happen strictly one after another. But @sec-cluster ended on the observation that communication is free only when it overlaps with useful computing, and a timer that forces everything into sequence can never see an overlap. It would even destroy one.
+
+A **profiler** watches from outside instead. PyTorch's profiler records every piece of work the GPU runs, called a **kernel**, with the moments it started and ended, without asking the program to wait. A matrix multiplication is a kernel. So is the all-reduce, which runs for as long as the exchange lasts. To read the thousands of records a few steps produce, sort the kernels into those that communicate and all the others, merge each pile into stretches of time, and ask how much of the communication time was also compute time.
+
+{{< include _generated/code_c14_overlap.html >}}
+
+The script profiles two forms of the same step on eight GPUs. The first is the step written by hand. The second hands the model to PyTorch's `DistributedDataParallel` wrapper, which arranges the same averaging differently: it does not wait for the backward pass to finish. As soon as the gradients of the last layers are ready it starts all-reducing them, in groups, while the backward pass carries on through the earlier layers.
+
+{{< include _generated/out_c14_profile.html >}}
+
+::: {#fig-c14-tracks}
+{{< include _generated/fig_c14_tracks.html >}}
+
+What GPU 0 was doing during three steps, as the profiler recorded it. Dark is compute, marigold is communication. Both forms are drawn to one time scale.
+:::
+
+In the step written by hand, the GPU communicates for {{< var c14.prof.hand_comm >}} ms of each step, in {{< var c14.prof.hand_calls >}} all-reduce, and {{< var c14.prof.hand_both_pct >}} per cent of that time overlaps with compute. In @fig-c14-tracks the marigold stretches of the top pair sit exactly in the gaps of the dark track: while the gradients travel, the GPU does nothing else.
+
+With the wrapper there are {{< var c14.prof.lib_calls >}} all-reduce calls in each step instead of one, and {{< var c14.prof.lib_both_pct >}} per cent of the communication time overlaps with compute. The marigold now lies underneath the dark: gradients travel while the backward pass is still running. That is what overlap looks like in a trace.
+
+Now look at what the overlap bought. The library's step takes {{< var c14.prof.lib_step >}} ms and the one written by hand {{< var c14.prof.hand_step >}} ms: the library's is {{< var c14.prof.diff_phrase >}}. The whole of the exposed communication was only {{< var c14.prof.hand_comm >}} ms, so that was the most there ever was to win, and the trace shows why not even that much was won. Communicating took {{< var c14.prof.lib_comm >}} ms of each step in the overlapped form, {{< var c14.prof.comm_ratio >}} times as long as by hand. Two things are at work. Many small all-reduces each pay a start-up cost that one large one pays once. And an all-reduce that shares the GPU with matrix multiplications has to compete with them for it, where the one written by hand had the GPU to itself.
+
+Overlap does not make communication free. It makes it happen at the same time as something else, and time is saved only to the extent that the GPU and the links have capacity to spare.
+
+The kernel names at the bottom of each block are what a profiler is most often read for: `AllReduce` is the collective, and the `gemm` kernels are the model's matrix multiplications. Something unexpected at the head of that list, such as a copy to the host, would be the first thing to remove. Because recording slows the program, the script takes its step times first, with the profiler off.
+
+## Is the answer still right?
+
+Speed is worth nothing if the job computes the wrong thing, and distributed training has a property that makes this checkable. Splitting a batch across GPUs and averaging their gradients is, mathematically, the same as computing the gradient of the whole batch on one GPU. So a run on [G]{.dG} GPUs, given the same batches, must trace the same loss curve as a run on one GPU. If it does not, there is a bug, and no speed-up matters until it is found.
+
+The last script makes the comparison. A small model is trained for {{< var c14.same.steps >}} steps on batches of {{< var c14.same.sequences >}} sequences three times: by one GPU that takes each whole batch, by eight GPUs that take {{< var c14.same.per_gpu >}} sequences each, and by eight GPUs with a deliberately planted mistake of a kind that really happens. In the third run every GPU reads the *same* slice of the batch, as it would if the data loader had not been told which process it serves.
+
+{{< include _generated/out_c14_same.html >}}
+
+::: {#fig-c14-loss}
+{{< include _generated/fig_c14_loss.html >}}
+
+The dots of the eight-GPU run lie on the line of the one-GPU run. The run with the planted bug leaves it.
+:::
+
+The correct eight-GPU run follows the one-GPU run to within {{< var c14.same.gap >}} over the whole curve. The gap is not exactly zero, because adding the same numbers in a different order gives a slightly different result in floating-point arithmetic. A gap of that size is the signature of a correct run. A gap that is visible on a chart is not.
+
+The run with the bug is the reason to make the check at all. It did not crash. It ran at full speed, and its loss fell. Looked at alone, its curve seems even healthier than the correct one: it ends at {{< var c14.same.bug_last >}} against {{< var c14.same.last >}}, because a model that is shown an eighth of the data can memorise it sooner. Only beside the one-GPU curve is it plainly a different training run: the eight GPUs were averaging eight copies of the same gradient. Its efficiency, measured by the scripts earlier in this chapter, would have been exactly as good as that of the correct run.
+
+The comparison is fair only if the *global* batch is equal, the whole {{< var c14.same.sequences >}} sequences against eight slices of {{< var c14.same.per_gpu >}}, and the batches are the same ones in the same order.
+
+## Reading the numbers to decide what to fix
+
+The measurements earn their keep when they lead to a decision.
+
+| What the measurement shows | What it means | What to do |
+|---|---|---|
+| Low MFU on one GPU | The time is going somewhere other than the model's arithmetic | Fix the single GPU first: number format, batch size, copies to the host |
+| Strong efficiency falls, serial fraction level | A fixed cost for each step: collective, optimizer | Make the step larger, or accept the ceiling of $1 / s$ |
+| Serial fraction rises with [G]{.dG} | Overhead that grows with the number of GPUs | Look at the collective and at the links the larger group uses |
+| Large data share | The loaders cannot keep up | More loader processes, or prepare the data beforehand |
+| Large waiting share | One participant is slower than the rest | Find it and replace or relieve it |
+| Large communication share with no overlap | Gradients travel while the GPUs do nothing | Overlap communication with the backward pass |
+| Loss curve differs from one GPU at equal global batch | A bug in how data or gradients are shared | Stop and find it before measuring anything else |
+
+For the job of this chapter the reading is short. One GPU is used within the usual range. Strong efficiency falls to {{< var c14.strong.g8.eff >}} per cent on eight GPUs with a level serial fraction of about {{< var c14.serial_pct >}} per cent, so the cost is fixed and not growing. The timers name it: three pieces of work whose size follows the model, of which the all-reduce is the smallest, and the profiler confirms that hiding the communication barely changes the step. The remedy is the one the weak rows point to: give each GPU a full batch, and the fixed costs fall back to a few per cent.
+
+## Check yourself
+
+Decide on an answer before opening each one.
+
+::: {.callout-note collapse="true" title="A job reaches a speed-up of 5 on 8 GPUs at a fixed batch. What is its serial fraction, and what is the most it can ever reach?"}
+The serial fraction is (1/5 - 1/8) divided by (1 - 1/8), which is 0.075 / 0.875, about 8.6 per cent. The speed-up can never pass 1 / 0.086, about 11.7, on any number of GPUs.
+:::
+
+::: {.callout-note collapse="true" title="One GPU of eight is 20 per cent slower than the others. Roughly how much slower is the whole job?"}
+Nearly 20 per cent. Every step waits for the slowest GPU before the gradients can be averaged, so the compute part of the step takes as long as the slow GPU needs, and the seven fast GPUs spend the difference waiting. The job runs at the pace of its slowest member.
+:::
+
+::: {.callout-note collapse="true" title="Two setups are measured on the same model. One has an MFU of 90 per cent, the other 45 per cent. Which trains faster?"}
+It cannot be told from MFU alone. MFU compares each setup with the peak of its own hardware and number format. In this chapter the 32-bit run had by far the higher MFU and trained many times slower. Tokens per second decides which is faster.
+:::
+
+::: {.callout-note collapse="true" title="Find the flaw: our job has 98 per cent scaling efficiency on 8 GPUs, so it will finish the same training run nearly 8 times sooner."}
+The 98 per cent is almost certainly a weak-scaling figure: every GPU kept a full batch, so the step did eight times the work in the same time. Finishing the *same* run sooner is a strong-scaling question, where the fixed costs of each step no longer hide behind a large batch. In this chapter the same code was nearly perfect in one sense and far from it in the other.
+:::
+
+## What to remember
+
+- MFU is the arithmetic the model needs, counted from its shape, divided by what the GPUs can deliver. It measures how well a setup is used, not which setup is faster.
+- Strong scaling fixes the work and weak scaling fixes the work on each GPU. They give very different efficiencies for the same code, so a scaling number means nothing until it says which it is.
+- A speed-up converts into a serial fraction, the share of the job that more GPUs do not shrink. It predicts larger runs from small ones and sets a ceiling of 1 divided by itself.
+- The serial part is not only communication. Anything in a step whose cost follows the model and not the batch, such as the optimizer, belongs to it.
+- A step lasts as long as its slowest GPU needs. Split the step into data, compute, communication and waiting before deciding what to fix, and use a profiler to see whether communication overlaps with compute.
+- Warm up, wait for the GPU before reading the clock, report the median, and check the loss against one GPU at an equal global batch.
