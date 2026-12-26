@@ -9,9 +9,15 @@ book:
   repo-url: https://github.com/debnsuma/distributed-training-at-scale
   repo-actions: [source, issue]
   page-navigation: true
+  sidebar:
+    tools:
+      - icon: file-earmark-pdf
+        href: Distributed-Training-at-Scale.pdf
+        text: Download the book as a PDF
   chapters:
     - index.qmd
-    - conventions.qmd
+    - 01-cluster.qmd
+    - 02-memory-wall.qmd
 
 format:
   html:

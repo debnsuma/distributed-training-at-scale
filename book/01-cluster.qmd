@@ -1,0 +1,166 @@
+# Meet the machine {#sec-cluster}
+
+::: lede
+Every method in this book splits work across GPUs, and split work has to be put back together. Before choosing a method, measure the two things it will be paid for in: how fast one GPU computes, and how fast data moves between them.
+:::
+
+## Two speeds decide everything
+
+Training on one GPU has one limit: how fast that GPU computes. Training on several adds a second one. The GPUs have to exchange data, such as gradients or the outputs of a layer, and that exchange takes time during which little else happens.
+
+So a method that uses [G]{.dG} GPUs is never [G]{.dG} times faster for free. It is faster by what the extra GPUs compute, minus what they spend talking to each other. Whether that trade is a good one depends on two numbers that belong to the machine, not to the method:
+
+- the **compute rate** of one GPU, and
+- the **bandwidth** of the links between GPUs: how many gigabytes they move per second.
+
+This chapter measures both.
+
+## What is in the box
+
+The first script asks the driver what the machine contains and how it is wired.
+
+::: {#fig-cluster-map}
+{{< include _generated/fig_cluster_map.html >}}
+
+The {{< var a100.name >}}. Every pair of GPUs has a direct link, drawn as the marigold bar. Each GPU also has a slower path to the host.
+:::
+
+Two kinds of link matter.
+
+- **A direct link between two GPUs.** On this machine it is NVLink, and the driver reports it as `{{< var a100.link >}}` for every pair: twelve NVLink lanes bonded together. Data goes from one GPU to the other without touching the host.
+- **The path to the host.** Each GPU is also attached to the processor and main memory through PCIe, the general-purpose connection that every expansion card uses. When two GPUs have no direct link, their data takes this path too.
+
+Not every machine looks like this. Many have direct links between some pairs only, and a machine with one GPU has none. That is why the script prints the link for each pair instead of assuming.
+
+| | {{< var a100.name >}} | {{< var spark.name >}} |
+|---|---|---|
+| GPUs | {{< var a100.gpus >}} | {{< var spark.gpus >}} |
+| Link between GPUs | `{{< var a100.link >}}`, every pair | none, there is one GPU |
+| Memory | 80 GB on each GPU | {{< var spark.memory_gb >}} GB shared with the host |
+
+## How to measure a link
+
+A specification says what a link was built for. A timed copy says what this machine delivers. The measurement is short: put a block of bytes at each end, copy from one to the other several times, and divide the bytes by the seconds.
+
+::: {#fig-timed-copy .column-page-right}
+{{< include _generated/panel_timed_copy.html >}}
+
+Timing a copy between two devices. Steps 3 and 5 are the ones that are easy to get wrong.
+:::
+
+Two details make the number trustworthy.
+
+**Warm up first.** The first copies between two devices set things up that later copies reuse. Timing them would measure the setup.
+
+**Wait before reading the clock.** A call to a GPU returns as soon as the work is queued, not when it is done. A clock read straight after the copy would show almost no time at all. The `timer` used in step 3 waits for every GPU to finish, both before the clock starts and before it stops.
+
+{{< include _generated/code_timer.html >}}
+
+The host end of a copy uses *pinned* memory: memory the operating system promises not to move, so the GPU can read and write it directly. Ordinary host memory would add an extra copy and measure something slower than the link.
+
+## What the links deliver
+
+The script copies between every ordered pair of GPUs, {{< var a100.pairs >}} pairs in all.
+
+::: {#fig-matrix}
+{{< include _generated/fig_bandwidth_matrix.html >}}
+
+Measured copy speed between every pair of GPUs on the {{< var a100.name >}}. Each row is the GPU that sends, each column the GPU that receives.
+:::
+
+Read the table for its sameness. Every pair falls between {{< var a100.slowest >}} and {{< var a100.fastest >}} GB per second, because every pair has the same kind of link. On a machine where some pairs lack a direct link, those cells would stand out as several times slower, and it would matter which GPUs were asked to talk to each other.
+
+Now the path to the host.
+
+::: {#fig-links}
+{{< include _generated/fig_links.html >}}
+
+The three kinds of copy on the {{< var a100.name >}}. Between GPUs, data moves about {{< var a100.vs_host >}} times faster than between a GPU and the host.
+:::
+
+| Copy | {{< var a100.name >}} | {{< var spark.name >}} |
+|---|---:|---:|
+| GPU to GPU | {{< var a100.gpu_to_gpu >}} GB/s | no second GPU |
+| Host to GPU | {{< var a100.host_to_gpu >}} GB/s | {{< var spark.host_to_gpu >}} GB/s |
+| GPU to host | {{< var a100.gpu_to_host >}} GB/s | {{< var spark.gpu_to_host >}} GB/s |
+
+Two consequences follow.
+
+- **GPUs should talk to each other, not through the host.** Anything that moves tensors to main memory and back pays the slow rate twice.
+- **A training loop should not move tensors to the host on every step.** Reading a single number, such as the loss, is fine. Moving a large tensor is not.
+
+The {{< var spark.name >}} is a different kind of machine. Its GPU and its processor share one pool of memory, so a copy "to the GPU" is a copy within the same memory, and it is quick. It has no links between GPUs to measure because it has one GPU.
+
+## How fast one GPU computes
+
+The other number is the compute rate. The script multiplies two large matrices and counts the arithmetic. Multiplying two matrices of size N by N takes
+
+$$\text{operations} = 2 * N * N * N$$
+
+one multiplication and one addition for each of $N * N * N$ terms. The rate is reported in TFLOP per second: trillions of such operations each second.
+
+::: {#fig-compute}
+{{< include _generated/fig_compute.html >}}
+
+The same multiplication in two number formats on one GPU of the {{< var a100.name >}}.
+:::
+
+| Number format | {{< var a100.name >}} | {{< var spark.name >}} |
+|---|---:|---:|
+| 32-bit (fp32) | {{< var a100.fp32 >}} TFLOP/s | {{< var spark.fp32 >}} TFLOP/s |
+| 16-bit (bf16) | {{< var a100.bf16 >}} TFLOP/s | {{< var spark.bf16 >}} TFLOP/s |
+
+The 16-bit format is about {{< var a100.bf16_gain >}} times faster on the {{< var a100.name >}}. A 16-bit number is half the size, but that alone would not explain it. These GPUs have dedicated hardware for matrix multiplication, and 16-bit numbers run on it. By default PyTorch keeps 32-bit multiplication in full precision, which does not use that hardware. This is why large models are trained in 16-bit arithmetic wherever possible.
+
+## An exchange rate between the two
+
+Put the two measurements side by side. Sending one gigabyte to a neighbouring GPU takes
+
+$$\text{time to send 1 GB} = \frac{1}{\text{bandwidth}} = \frac{1}{{{< var a100.gpu_to_gpu >}} \text{ GB/s}} \approx {{< var a100.ms_per_gb >}} \text{ ms}$$
+
+and in that time the GPU could have done
+
+$$\text{compute given up} = \frac{\text{compute rate}}{\text{bandwidth}} \approx {{< var a100.tflop_per_gb >}} \text{ TFLOP for each gigabyte sent}$$
+
+That is the exchange rate of this machine: **a gigabyte on the wire costs about as much time as {{< var a100.tflop_per_gb >}} trillion operations of 16-bit arithmetic.**
+
+It turns every method in this book into a question with numbers in it. Suppose a method needs each GPU to send the gradients of a model with {{< var model.billions >}} billion parameters once per step. In 32-bit numbers that is {{< var model.gradients_gb >}} GB, so about {{< var a100.grad_send_ms >}} ms on the wire to reach one neighbour. If a step takes a second, that is small. If a step takes 50 ms, it is a third of the step. The method did not change. The ratio did.
+
+Communication costs nothing only when the GPU has that much computing to do while the data is moving. Arranging for that overlap is a large part of what the methods in this book are about.
+
+## Run it yourself
+
+```bash
+uv run python code/01-cluster/01_inventory.py       # the GPUs and how they are wired
+uv run python code/01-cluster/02_link_bandwidth.py  # timed copies over every link
+uv run python code/01-cluster/03_compute_rate.py    # matrix multiplication in two formats
+```
+
+All three run on a machine with one GPU. The first two then report that there are no links between GPUs.
+
+## Check yourself
+
+Decide on an answer before opening each one.
+
+::: {.callout-note collapse="true" title="A copy between two GPUs is timed without waiting for the GPUs to finish. What does the result look like?"}
+Far too fast. The call returns when the copy is queued, so the clock stops before the data has moved. The number measures how quickly work can be queued, not how quickly it is done.
+:::
+
+::: {.callout-note collapse="true" title="One cell of the bandwidth table is ten times lower than the rest. What does that tell you?"}
+That pair of GPUs has no direct link, so their data goes through the host. A method that makes those two GPUs exchange data often will be slow, and choosing different pairs can fix it.
+:::
+
+::: {.callout-note collapse="true" title="A machine has links twice as fast and GPUs twice as fast. Does communication matter less on it?"}
+No. What matters is the ratio of compute rate to bandwidth, and that is unchanged. A gigabyte sent still costs the same amount of computing given up.
+:::
+
+::: {.callout-note collapse="true" title="Find the flaw: with eight GPUs, a training step is eight times faster."}
+Only if nothing has to be exchanged, and something always does. The eight GPUs must share results on every step, and the time that takes does not shrink as GPUs are added. The measured speed-up is always below the number of GPUs.
+:::
+
+## What to remember
+
+- Two numbers describe a machine for distributed training: the compute rate of a GPU and the bandwidth between GPUs.
+- Direct links between GPUs are an order of magnitude faster than the path through the host.
+- 16-bit arithmetic is many times faster than 32-bit on these GPUs, which is why training uses it.
+- The ratio of compute rate to bandwidth says how much computing a gigabyte of communication costs.

@@ -1,0 +1,182 @@
+# The memory wall {#sec-memory}
+
+::: lede
+A model whose weights fit on a GPU can still fail to train on it. Training holds far more than the weights, and most of the extra is fixed by the size of the model. This chapter counts it, then measures it.
+:::
+
+## What a training step holds
+
+Training repeats one step. Each step has four phases, and each phase puts something in GPU memory or takes it out.
+
+::: {#fig-training-step .column-page-right}
+{{< include _generated/panel_training_step.html >}}
+
+One training step, beside the loop that runs it. After each phase the script records how much memory the GPU holds.
+:::
+
+1. **Forward.** The batch goes through the model. Every layer keeps its output, because the backward pass will need it. These kept outputs are the **activations**.
+2. **Backward.** Working from the last layer to the first, the model computes one **gradient** for each weight: how the loss would change if that weight changed. As each layer finishes, its activations are released.
+3. **Optimizer step.** The optimizer uses the gradients to update the weights. Most optimizers also keep notes of their own from step to step. This is the **optimizer state**.
+4. **Clear the gradients.** They have been used, so they are dropped.
+
+So four things take up memory during training: the **weights**, the **gradients**, the **optimizer state** and the **activations**. The first three have something in common. There is one gradient for each weight, and the optimizer keeps a fixed number of values for each weight. Their size depends on one number only: how many weights the model has.
+
+## Counting parameters from the shape
+
+A weight is also called a parameter, and the count is written [P]{.dP}. It can be worked out from the shape of the model without building it. The model in this chapter has the layout of a modern language model:
+
+- an **embedding** with one row of [D]{.dD} numbers for each of the [V]{.dV} tokens in the vocabulary;
+- [L]{.dL} layers, each with four [D]{.dD} by [D]{.dD} matrices for attention and three [D]{.dD} by $F$ matrices for the feed-forward part, where $F$ is the width of that part;
+- two small scaling vectors of [D]{.dD} numbers in each layer, and one more at the end.
+
+$$\dP = \dV * \dD + \dL * (4 * \dD * \dD + 3 * \dD * F + 2 * \dD) + \dD$$
+
+{{< include _generated/code_count_parameters.html >}}
+
+With [V]{.dV} = {{< var model.vocab >}}, [D]{.dD} = {{< var model.width >}}, [L]{.dL} = {{< var model.layers >}} and $F$ = {{< var model.mlp >}}, this gives {{< var model.parameters >}} parameters, or {{< var model.billions >}} billion. The measuring script builds the real model and stops with an error if its parameter count differs from this formula by even one.
+
+## Sixteen bytes for every parameter
+
+Now multiply by what each parameter costs. In the plainest setting, every number is stored in 32 bits, which is 4 bytes, and the optimizer is Adam. Adam keeps two running averages for every weight: one of its gradient and one of its squared gradient.
+
+::: {#fig-bytes}
+{{< include _generated/fig_bytes_per_parameter.html >}}
+
+What training holds for each parameter with 32-bit numbers and the Adam optimizer. The two shaded boxes are the optimizer's own notes.
+:::
+
+$$\text{training memory, before activations} = 16 * \dP \text{ bytes}$$
+
+For this chapter's model:
+
+| Held in memory | Bytes for each parameter | Total |
+|---|---:|---:|
+| Weights | 4 | {{< var model.weights_gb >}} GB |
+| Gradients | 4 | {{< var model.gradients_gb >}} GB |
+| Optimizer state | 8 | {{< var model.optimizer_gb >}} GB |
+| Together | 16 | {{< var model.train_gb >}} GB |
+
+Training needs four times the memory of the weights, and no batch has been processed yet.
+
+## Checking it on a GPU
+
+Arithmetic is a claim. The script `02_measure_step.py` runs real training steps on a batch of {{< var step.batch >}} sequences of {{< var step.tokens >}} tokens, and after every phase asks the GPU how much memory is held.
+
+{{< include _generated/code_record.html >}}
+
+::: {#fig-timeline}
+{{< include _generated/fig_step_timeline.html >}}
+
+Memory held after each phase of three training steps, measured on the {{< var a100.name >}}. The first step is lower than the others because the optimizer has not created its state yet.
+:::
+
+| After | Step 1 | Step 2 | What is held from step 2 on |
+|---|---:|---:|---|
+| Loading the weights | {{< var step.after_load >}} GB | | weights |
+| Forward | {{< var step.s1_forward >}} GB | {{< var step.s2_forward >}} GB | weights, optimizer state, activations |
+| Backward | {{< var step.s1_backward >}} GB | {{< var step.s2_backward >}} GB | weights, optimizer state, gradients |
+| Optimizer step | {{< var step.s1_optimizer >}} GB | {{< var step.s2_optimizer >}} GB | weights, optimizer state, gradients |
+| Clearing gradients | {{< var step.s1_clearing >}} GB | {{< var step.s2_clearing >}} GB | weights, optimizer state |
+
+Follow the first step. Loading the model takes {{< var step.after_load >}} GB. The forward pass adds the activations. The backward pass releases them and leaves the gradients, so memory drops to weights plus gradients. Then the optimizer runs for the first time and creates its two averages, and memory jumps by twice the size of the weights. From here on that state never leaves: {{< var step.s1_clearing >}} GB is the floor for the rest of the run, three times the weights. This is why the forward and backward rows are higher in step 2 than in step 1.
+
+Subtracting one row from another gives each term on its own:
+
+| | Measured | From the arithmetic |
+|---|---:|---:|
+| Weights | {{< var step.weights >}} GB | {{< var step.weights_formula >}} GB |
+| Gradients | {{< var step.gradients >}} GB | {{< var step.weights_formula >}} GB |
+| Optimizer state | {{< var step.optimizer >}} GB | {{< var step.optimizer_formula >}} GB |
+| Activations | {{< var step.activations >}} GB | depends on the batch |
+
+The three fixed terms match. The weights come out 66 MB above the arithmetic for a mundane reason: the GPU's memory allocator rounds each large tensor up to a block size, and each of the 66 feed-forward matrices gains 1 MB.
+
+::: {#fig-memory-bar}
+{{< include _generated/fig_memory_bar.html >}}
+
+The four terms to scale. Three are fixed by the model. One is set by the batch.
+:::
+
+**Where is the highest point?** Not where it might be expected. The highest reading, {{< var step.peak >}} GB, comes during the {{< var step.peak_phase >}} pass of step 2, just above the level at the end of the forward pass. At the start of the backward pass all the activations are still held and the first gradients are already being created. For a moment the GPU holds everything at once. That moment, {{< var step.times_weights >}} times the size of the weights here, is what has to fit.
+
+## The term that settings can change
+
+The activations are different from the other three. Their size depends on the batch: how many sequences, and how long each one is. `03_activation_growth.py` measures what a forward pass adds as the sequences get longer, first in 32-bit numbers and then with mixed precision, which computes in 16 bits.
+
+::: {#fig-activations}
+{{< include _generated/fig_activations.html >}}
+
+Memory added by one forward pass for a batch of {{< var step.batch >}} sequences, measured on the {{< var a100.name >}}.
+:::
+
+| Tokens per sequence | 32-bit | 16-bit (mixed precision) | Difference |
+|---:|---:|---:|---:|
+| 256 | {{< var a100.act.t256.fp32 >}} GB | {{< var a100.act.t256.bf16 >}} GB | {{< var a100.act.t256.diff >}} GB |
+| 512 | {{< var a100.act.t512.fp32 >}} GB | {{< var a100.act.t512.bf16 >}} GB | {{< var a100.act.t512.diff >}} GB |
+| 1,024 | {{< var a100.act.t1024.fp32 >}} GB | {{< var a100.act.t1024.bf16 >}} GB | {{< var a100.act.t1024.diff >}} GB |
+| 2,048 | {{< var a100.act.t2048.fp32 >}} GB | {{< var a100.act.t2048.bf16 >}} GB | {{< var a100.act.t2048.diff >}} GB |
+
+The 32-bit column doubles each time the sequence doubles. Activations are in proportion to the number of tokens in the batch, so halving the batch halves them. That is the lever: when a job runs out of memory, the batch is what can give.
+
+The 16-bit column holds a surprise. At short sequences mixed precision uses *more* memory, not less. In PyTorch, mixed precision keeps the weights in 32 bits and makes a 16-bit copy of each one as its layer runs. Those copies stay until the backward pass has used them. So mixed precision halves the activations and adds a fixed cost of about 2 bytes for every parameter. With short sequences the fixed cost is larger than the saving. With long sequences the saving wins, and it keeps growing.
+
+Mixed precision is used for its speed, which the previous chapter measured, at least as much as for its memory. And it does nothing for the 16 bytes per parameter: weights, gradients and optimizer state are all still 32-bit.
+
+## Why one GPU is not enough
+
+Apply the 16 bytes to models of well-known sizes, against a GPU with 80 GB.
+
+::: {#fig-models}
+{{< include _generated/fig_models.html >}}
+
+How many 80 GB GPUs it takes to hold the weights, gradients and optimizer state alone, with no batch at all.
+:::
+
+| Model size | Weights alone | To train, before activations | 80 GB GPUs |
+|---|---:|---:|---:|
+| {{< var model.billions >}} billion (this chapter) | {{< var models.m0.weights >}} GB | {{< var models.m0.train >}} GB | {{< var models.m0.cards >}} |
+| 8 billion | {{< var models.m1.weights >}} GB | {{< var models.m1.train >}} GB | {{< var models.m1.cards >}} |
+| 70 billion | {{< var models.m2.weights >}} GB | {{< var models.m2.train >}} GB | {{< var models.m2.cards >}} |
+| 405 billion | {{< var models.m3.weights >}} GB | {{< var models.m3.train >}} GB | {{< var models.m3.cards >}} |
+
+An 8 billion parameter model is often described as small. Its weights fit on one GPU with room to spare, and it can answer questions there. It cannot be trained there: the state alone needs {{< var models.m1.train >}} GB.
+
+This is the memory wall. It is not a shortage that a slightly bigger GPU fixes, because model sizes have grown far faster than GPU memory. The only way past it is to spread the model's state, its activations, or both, over several GPUs. Each way of doing that saves memory and spends communication, and the previous chapter measured what communication costs on this machine.
+
+## Run it yourself
+
+```bash
+uv run python code/02-memory-wall/01_bytes_per_parameter.py   # the arithmetic, no GPU needed
+uv run python code/02-memory-wall/02_measure_step.py          # memory after every phase
+uv run python code/02-memory-wall/03_activation_growth.py     # what the batch adds
+```
+
+The measuring scripts need about 32 GB of GPU memory. On a smaller GPU, add `--layers 8` to shrink the model.
+
+## Check yourself
+
+Decide on an answer before opening each one.
+
+::: {.callout-note collapse="true" title="A model's weights take 30 GB. Why does it not train on an 80 GB GPU?"}
+The weights are 4 of the 16 bytes that training holds for each parameter. Gradients take 4 more and the optimizer 8, so the state alone is 120 GB before any batch is processed.
+:::
+
+::: {.callout-note collapse="true" title="Why is memory lower during the first step than during every later one?"}
+Adam creates its two running averages the first time it runs. Until then the GPU holds no optimizer state. After the first step that state stays for the whole run.
+:::
+
+::: {.callout-note collapse="true" title="A job runs out of memory. Which of the four terms can a setting reduce?"}
+The activations, by using a smaller batch or shorter sequences. The other three are fixed by the number of parameters.
+:::
+
+::: {.callout-note collapse="true" title="Find the flaw: mixed precision halves the memory needed for training."}
+It halves the activations only, and it adds a 16-bit copy of the weights while a step runs. The weights, gradients and optimizer state stay in 32 bits. With short sequences it can even use more memory than before.
+:::
+
+## What to remember
+
+- Training holds four things: weights, gradients, optimizer state and activations.
+- With 32-bit numbers and Adam, the first three cost 16 bytes for every parameter, four times the weights.
+- That part is fixed by the size of the model. Only the activations depend on the batch.
+- Memory is highest at the start of the backward pass, when activations and the first gradients are held together.
+- Models outgrew single GPUs long ago, which is why training is distributed at all.

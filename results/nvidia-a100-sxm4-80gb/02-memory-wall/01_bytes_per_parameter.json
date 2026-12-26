@@ -1,0 +1,51 @@
+{
+  "env": {
+    "gpu": "NVIDIA A100-SXM4-80GB",
+    "gpu_count": 8,
+    "memory_gb": 79.2,
+    "arch": "x86_64",
+    "torch": "2.16.0+cu132",
+    "python": "3.12.3"
+  },
+  "config": {
+    "vocab": 32000,
+    "width": 2048,
+    "layers": 22,
+    "heads": 16,
+    "mlp": 5504
+  },
+  "parameters": 1178691584,
+  "bytes_per_parameter": 16,
+  "train_bytes": 18859065344,
+  "card_gb": 80,
+  "models": [
+    {
+      "model": "this chapter's model",
+      "parameters": 1178691584,
+      "weights_gb": 4.390968322753906,
+      "train_gb": 17.563873291015625,
+      "cards": 0.21954841613769532
+    },
+    {
+      "model": "8B",
+      "parameters": 8000000000.0,
+      "weights_gb": 29.802322387695312,
+      "train_gb": 119.20928955078125,
+      "cards": 1.4901161193847656
+    },
+    {
+      "model": "70B",
+      "parameters": 70000000000.0,
+      "weights_gb": 260.770320892334,
+      "train_gb": 1043.081283569336,
+      "cards": 13.0385160446167
+    },
+    {
+      "model": "405B",
+      "parameters": 405000000000.0,
+      "weights_gb": 1508.7425708770752,
+      "train_gb": 6034.970283508301,
+      "cards": 75.43712854385376
+    }
+  ]
+}

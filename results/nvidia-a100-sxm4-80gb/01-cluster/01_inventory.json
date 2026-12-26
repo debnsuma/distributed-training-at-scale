@@ -1,0 +1,139 @@
+{
+  "env": {
+    "gpu": "NVIDIA A100-SXM4-80GB",
+    "gpu_count": 8,
+    "memory_gb": 79.2,
+    "arch": "x86_64",
+    "torch": "2.16.0+cu132",
+    "python": "3.12.3"
+  },
+  "gpus": [
+    {
+      "index": 0,
+      "name": "NVIDIA A100-SXM4-80GB",
+      "memory_gb": 79.2
+    },
+    {
+      "index": 1,
+      "name": "NVIDIA A100-SXM4-80GB",
+      "memory_gb": 79.2
+    },
+    {
+      "index": 2,
+      "name": "NVIDIA A100-SXM4-80GB",
+      "memory_gb": 79.2
+    },
+    {
+      "index": 3,
+      "name": "NVIDIA A100-SXM4-80GB",
+      "memory_gb": 79.2
+    },
+    {
+      "index": 4,
+      "name": "NVIDIA A100-SXM4-80GB",
+      "memory_gb": 79.2
+    },
+    {
+      "index": 5,
+      "name": "NVIDIA A100-SXM4-80GB",
+      "memory_gb": 79.2
+    },
+    {
+      "index": 6,
+      "name": "NVIDIA A100-SXM4-80GB",
+      "memory_gb": 79.2
+    },
+    {
+      "index": 7,
+      "name": "NVIDIA A100-SXM4-80GB",
+      "memory_gb": 79.2
+    }
+  ],
+  "nccl": true,
+  "bf16": true,
+  "links": [
+    [
+      "X",
+      "NV12",
+      "NV12",
+      "NV12",
+      "NV12",
+      "NV12",
+      "NV12",
+      "NV12"
+    ],
+    [
+      "NV12",
+      "X",
+      "NV12",
+      "NV12",
+      "NV12",
+      "NV12",
+      "NV12",
+      "NV12"
+    ],
+    [
+      "NV12",
+      "NV12",
+      "X",
+      "NV12",
+      "NV12",
+      "NV12",
+      "NV12",
+      "NV12"
+    ],
+    [
+      "NV12",
+      "NV12",
+      "NV12",
+      "X",
+      "NV12",
+      "NV12",
+      "NV12",
+      "NV12"
+    ],
+    [
+      "NV12",
+      "NV12",
+      "NV12",
+      "NV12",
+      "X",
+      "NV12",
+      "NV12",
+      "NV12"
+    ],
+    [
+      "NV12",
+      "NV12",
+      "NV12",
+      "NV12",
+      "NV12",
+      "X",
+      "NV12",
+      "NV12"
+    ],
+    [
+      "NV12",
+      "NV12",
+      "NV12",
+      "NV12",
+      "NV12",
+      "NV12",
+      "X",
+      "NV12"
+    ],
+    [
+      "NV12",
+      "NV12",
+      "NV12",
+      "NV12",
+      "NV12",
+      "NV12",
+      "NV12",
+      "X"
+    ]
+  ],
+  "link_kinds": [
+    "NV12"
+  ]
+}

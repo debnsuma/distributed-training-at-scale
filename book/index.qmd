@@ -1,20 +1,91 @@
-# Welcome {.unnumbered}
+# Start here {.unnumbered}
 
 ::: lede
-A large language model does not fit on one GPU, and would take years to train on one if it did. This book is about how the work is divided: what is split, what must be sent between GPUs, and what each choice costs.
+A large language model does not fit on one GPU, and would take years to train on one if it did. This book is about how the work is divided: what is split, what has to be sent between GPUs, and what each choice costs.
 :::
 
 ::: wip
 This book is a work in progress. Chapters are added and revised as they are written.
 :::
 
+::: {#fig-cover}
+{{< include _generated/fig_cover.html >}}
+
+Distributed training in one picture. One batch of data is split across several GPUs. Each works on its share, and they exchange results over the network so that all of them keep the same model.
+:::
+
 ## What makes this book different
 
-Every idea is connected to three things you can check for yourself.
+Most explanations of distributed training stop at the idea. This one connects every idea to three things you can check for yourself.
 
 - **A diagram.** Tensors are drawn to scale, and each dimension has one colour that it keeps in every figure, equation and line of code.
-- **The code.** Next to many diagrams sits the code that implements them. Select a block in the diagram and the lines that carry it out light up.
-- **A measurement.** Every chart and every number in the text comes from running that code on real GPUs. Nothing is typed in by hand.
+- **The code.** Next to many diagrams sits the code that implements them. Select a block in the diagram and the lines that carry it out light up. Select a line and its block lights up.
+- **A measurement.** Every chart and every number in the text comes from running that code on real GPUs. Nothing is typed in by hand. When the code changes, the book is rebuilt from it.
+
+## How to read it
+
+Read a chapter with a terminal open. Each one ends with the commands that reproduce its numbers. The code lives in the same repository as the book, one folder per chapter.
+
+You need Python, a little PyTorch, and a rough idea of how a neural network is trained. The parts that matter here are explained again where they are needed.
+
+## One letter, one colour
+
+Every size that matters has a letter, and every letter has a colour. The colour is the same in a figure, in an equation, in a sentence and in a code comment.
+
+| Letter | Meaning |
+|---|---|
+| [S]{.dS} | Sequence length: the number of tokens so far |
+| [D]{.dD} | Model width: the length of the vector that represents one token |
+| [H]{.dH} | Number of attention heads |
+| [d]{.dd} | Head width, [D]{.dD} / [H]{.dH} |
+| [L]{.dL} | Number of layers |
+| [V]{.dV} | Vocabulary size |
+| [B]{.dB} | Batch size: sequences processed together |
+| [P]{.dP} | Number of parameters in the model |
+| [G]{.dG} | Number of GPUs working together |
+
+So a shape written ([S]{.dS}, [D]{.dD}) is a table with one row per token and one column per feature.
+
+## Tensors are drawn to scale
+
+::: {#fig-shapes}
+{{< include _generated/fig_shape_demo.html >}}
+
+A tall tensor holds many tokens and a wide one holds many features. Each edge has the colour of the dimension it measures, with the letter beside it. The dark tag is the name of the tensor and is never a dimension. A stack means there is one such tensor per attention head.
+:::
+
+## Multiplication is written with a star
+
+Every product is written with `*`, as in $16 * \dP$. Between two matrices, `*` means matrix multiplication, which Python writes as `@`.
+
+## Numbers come from runs
+
+A number in the text, a row in a table and a point on a chart are all read from result files that the scripts wrote on a real machine. If you run the scripts yourself, your files appear next to ours under `results/`.
+
+## Figures that link to code
+
+When a figure sits beside a listing, its blocks are numbered. Point at a block, or select it, to highlight the lines that implement it. It works in the other direction too. The line numbers are the real line numbers of the file named above the listing.
+
+## The machines behind the numbers
+
+All code is run on real hardware before it is published. Charts show the first machine. The second has a single GPU, so it runs only the parts that do not need several.
+
+| | {{< var a100.name >}} | {{< var spark.name >}} |
+|---|---|---|
+| GPUs | {{< var a100.gpus >}} x {{< var a100.gpu >}} | {{< var spark.gpus >}} x {{< var spark.gpu >}} |
+| Memory | 80 GB per GPU | {{< var spark.memory_gb >}} GB, shared by CPU and GPU |
+| CPU architecture | x86_64 | ARM (aarch64) |
+| PyTorch | {{< var a100.torch >}} | {{< var spark.torch >}} |
+
+## Get the code
+
+```bash
+git clone https://github.com/debnsuma/distributed-training-at-scale.git
+cd distributed-training-at-scale
+make setup     # install the pinned packages into .venv
+make check     # print the GPUs, memory and versions of this machine
+make run       # run every script of every chapter
+```
 
 ## A companion book
 

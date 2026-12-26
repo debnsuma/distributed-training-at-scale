@@ -1,0 +1,13 @@
+{
+  "env": {
+    "gpu": "NVIDIA A100-SXM4-80GB",
+    "gpu_count": 8,
+    "memory_gb": 79.2,
+    "arch": "x86_64",
+    "torch": "2.16.0+cu132",
+    "python": "3.12.3"
+  },
+  "n": 8192,
+  "fp32_tflops": 19.17365563888352,
+  "bf16_tflops": 273.2785643226113
+}

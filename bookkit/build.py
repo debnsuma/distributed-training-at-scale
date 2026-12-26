@@ -9,28 +9,164 @@ are missing, so the pages cannot drift away from the scripts.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import yaml
 
-from bookkit import figures
+from bookkit import charts, figures
 from bookkit.listing import listing, panel
 from bookkit.svg import Fig
 from bookkit.theme import page_head
 
 ROOT = Path(__file__).resolve().parent.parent
 BOOK, GEN, SVG = ROOT / "book", ROOT / "book" / "_generated", ROOT / "figures"
+MACHINES = {"a100": ("nvidia-a100-sxm4-80gb", "A100 server"), "spark": ("nvidia-gb10", "DGX Spark")}
+PRIMARY = "a100"  # the machine whose runs the charts show: this book needs several GPUs
+GB = 2**30
 
-PANELS: dict = {}    # name -> (figure, path, scope, steps, layout)
-LISTINGS: dict = {}  # name -> (path, scope)
+
+def result(machine: str, chapter: str, name: str) -> dict:
+    path = ROOT / "results" / MACHINES[machine][0] / chapter / f"{name}.json"
+    if not path.exists():
+        raise SystemExit(f"missing result {path.relative_to(ROOT)}: run `make run` on that machine")
+    return json.loads(path.read_text())
+
+
+def gb(v: float, digits: int = 1) -> str:
+    return f"{v / GB:.{digits}f}"
 
 
 def variables() -> dict:
-    return {}
+    v: dict = {}
+    for m, (_, pretty) in MACHINES.items():
+        inv = result(m, "01-cluster", "01_inventory")
+        bw = result(m, "01-cluster", "02_link_bandwidth")
+        cr = result(m, "01-cluster", "03_compute_rate")
+        act = result(m, "02-memory-wall", "03_activation_growth")
+        env = inv["env"]
+        entry = {
+            "name": pretty, "gpu": env["gpu"], "gpus": env["gpu_count"],
+            "memory_gb": f"{env['memory_gb']:.0f}", "torch": env["torch"].split("+")[0],
+            "host_to_gpu": f"{bw['host_to_gpu']:.0f}", "gpu_to_host": f"{bw['gpu_to_host']:.0f}",
+            "fp32": f"{cr['fp32_tflops']:.0f}", "bf16": f"{cr['bf16_tflops']:.0f}",
+            "bf16_gain": f"{cr['bf16_tflops'] / cr['fp32_tflops']:.0f}",
+            "act": {f"t{r['tokens']}": {"fp32": gb(r["fp32"]), "bf16": gb(r["bf16"]),
+                                        "diff": f"{(r['bf16'] - r['fp32']) / GB:+.1f}"}
+                    for r in act["rows"]},
+        }
+        if bw["gpu_to_gpu"]:
+            pairs = [x for row in bw["matrix"] for x in row if x is not None]
+            entry |= {
+                "gpu_to_gpu": f"{bw['gpu_to_gpu']:.0f}", "pairs": len(pairs),
+                "slowest": f"{min(pairs):.0f}", "fastest": f"{max(pairs):.0f}",
+                "link": inv["link_kinds"][0],
+                "vs_host": f"{bw['gpu_to_gpu'] / bw['gpu_to_host']:.0f}",
+                "ms_per_gb": f"{1000 / bw['gpu_to_gpu']:.1f}",
+                "tflop_per_gb": f"{cr['bf16_tflops'] / bw['gpu_to_gpu']:.1f}",
+                "raw_gpu_to_gpu": bw["gpu_to_gpu"],
+            }
+        v[m] = entry
+    count = result(PRIMARY, "02-memory-wall", "01_bytes_per_parameter")
+    step = result(PRIMARY, "02-memory-wall", "02_measure_step")
+    P = count["parameters"]
+    held = {(r["step"], r["phase"]): r for r in step["rows"]}
+    v["model"] = {
+        "parameters": f"{P:,}", "billions": f"{P / 1e9:.2f}",
+        **{k: f"{val:,}" for k, val in count["config"].items()},
+        "weights_gb": gb(P * 4), "gradients_gb": gb(P * 4), "optimizer_gb": gb(P * 8),
+        "train_gb": gb(P * 16),
+    }
+    v["step"] = {
+        "batch": step["batch"], "tokens": f"{step['tokens']:,}",
+        "weights": gb(step["weights"], 2), "gradients": gb(step["gradients"], 2),
+        "optimizer": gb(step["optimizer"], 2), "activations": gb(step["activations"]),
+        "peak": gb(step["peak"]), "peak_phase": step["peak_phase"],
+        "weights_formula": gb(P * 4, 2), "optimizer_formula": gb(P * 8, 2),
+        "after_load": gb(held[(0, "loading the weights")]["held"]),
+        **{f"s{s}_{p.split()[0]}": gb(held[(s, p)]["held"])
+           for s in (1, 2) for p in ("forward", "backward", "optimizer step", "clearing gradients")},
+        "times_weights": f"{step['peak'] / step['weights']:.1f}",
+    }
+    v["a100"]["grad_send_ms"] = f"{P * 4 / GB / v['a100'].pop('raw_gpu_to_gpu') * 1000:.0f}"
+    v["models"] = {f"m{i}": {"name": r["model"], "weights": f"{r['weights_gb']:,.0f}",
+                             "train": f"{r['train_gb']:,.0f}", "cards": f"{r['cards']:.1f}"}
+                   for i, r in enumerate(count["models"])}
+    return v
 
 
 def build_figures() -> dict[str, Fig]:
-    return {"shape_demo": figures.shape_demo()}
+    inv = result(PRIMARY, "01-cluster", "01_inventory")
+    bw = result(PRIMARY, "01-cluster", "02_link_bandwidth")
+    cr = result(PRIMARY, "01-cluster", "03_compute_rate")
+    count = result(PRIMARY, "02-memory-wall", "01_bytes_per_parameter")
+    step = result(PRIMARY, "02-memory-wall", "02_measure_step")
+    act = result(PRIMARY, "02-memory-wall", "03_activation_growth")["rows"]
+    short = {"loading the weights": "load", "forward": "fwd", "backward": "bwd",
+             "optimizer step": "opt", "clearing gradients": "clear"}
+    return {
+        "cover": figures.cover(),
+        "shape_demo": figures.shape_demo(),
+        "cluster_map": figures.cluster_map(inv, bw),
+        "bandwidth_matrix": figures.matrix(bw["matrix"], "Copy speed between every pair of GPUs"),
+        "links": charts.bar_chart(
+            "Copy speed of each kind of link", ["GPU to GPU", "host to GPU", "GPU to host"],
+            [bw["gpu_to_gpu"], bw["host_to_gpu"], bw["gpu_to_host"]], "GB per second", "link"),
+        "compute": charts.bar_chart(
+            "Matrix multiplication speed in two number formats", ["32-bit (fp32)", "16-bit (bf16)"],
+            [cr["fp32_tflops"], cr["bf16_tflops"]], "TFLOP per second", "number format"),
+        "timed_copy": figures.flow("Timing a copy between two devices", [
+            ("Make two buffers", "256 MB at each end of the link"),
+            ("Warm up", "a few copies that are not timed"),
+            ("Wait, then start the clock", "the GPUs must be idle first"),
+            ("Copy ten times", ""),
+            ("Wait, then stop the clock", "only finished work counts")]),
+        "bytes_per_parameter": figures.bytes_per_parameter(),
+        "memory_bar": figures.memory_bar(step),
+        "training_step": figures.flow("One training step", [
+            ("Forward", "every layer keeps its output"),
+            ("Backward", "one gradient per weight"),
+            ("Optimizer step", "the weights are updated"),
+            ("Clear the gradients", "ready for the next batch")], loop=(1, 4)),
+        "step_timeline": charts.line_chart(
+            "Memory held after each phase of three training steps",
+            [short[r["phase"]] for r in step["rows"]],
+            [("held", [r["held"] / GB for r in step["rows"]], "a")],
+            "GB held on the GPU", "phase of the step, three steps in a row", unit="GB",
+            fmt="{:.1f}", end_labels=False),
+        "models": charts.bar_chart(
+            "80 GB GPUs needed to hold the training state",
+            [r["model"].replace("this chapter's model", "1.2B") for r in count["models"]],
+            [r["cards"] for r in count["models"]], "80 GB GPUs", "model size", fmt="{:.1f}"),
+        "activations": charts.line_chart(
+            "What a forward pass adds, in 32-bit and 16-bit numbers",
+            [str(r["tokens"]) for r in act],
+            [("32-bit", [r["fp32"] / GB for r in act], "a"),
+             ("16-bit", [r["bf16"] / GB for r in act], "b")],
+            "GB added by the forward pass", "tokens per sequence", unit="GB", fmt="{:.1f}"),
+    }
+
+
+PANELS = {
+    "timed_copy": ("timed_copy", "code/01-cluster/02_link_bandwidth.py", "copy_rate",
+                   {1: ["buffer(src), buffer(dst)"], 2: ["range(WARMUP)", "not timed"],
+                    3: ["with timer()"], 4: ["range(REPEATS)", "b.copy_(a)"],
+                    5: ["return BUFFER_BYTES"]},
+                   "code-wide"),
+    "training_step": ("training_step", "code/02-memory-wall/02_measure_step.py",
+                      ("logits = model(ids)", 'record(step, "clearing gradients")'),
+                      {1: ["logits = model(ids)", "loss = F.cross_entropy", 'record(step, "forward")'],
+                       2: ["loss.backward()", "del logits", 'record(step, "backward")'],
+                       3: ["optimizer.step()", 'record(step, "optimizer step")'],
+                       4: ["optimizer.zero_grad", 'record(step, "clearing gradients")']},
+                      "code-wide"),
+}
+
+LISTINGS = {
+    "count_parameters": ("code/02-memory-wall/llama_shape.py", "count_parameters"),
+    "record": ("code/02-memory-wall/02_measure_step.py", "record"),
+    "timer": ("dts/__init__.py", ("class timer:", "self.ms = ")),
+}
 
 
 def raw(html: str) -> str:
@@ -53,7 +189,7 @@ def main() -> None:
     (GEN / "head.html").write_text(page_head())
     (BOOK / "_variables.yml").write_text(
         "# Generated by bookkit.build from results/. Do not edit.\n"
-        + yaml.safe_dump(variables() or {"book": "distributed-training-at-scale"}, sort_keys=False))
+        + yaml.safe_dump(variables(), sort_keys=False))
     print(f"built {len(figs)} figures, {len(PANELS)} code panels, {len(LISTINGS)} listings")
 
 
