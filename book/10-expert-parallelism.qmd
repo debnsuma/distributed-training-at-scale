@@ -1,0 +1,308 @@
+# Expert parallelism {#sec-expert}
+
+::: lede
+A mixture-of-experts model keeps many feed-forward networks in every layer and sends each token through only a few of them. That makes the model large in memory and cheap in arithmetic, which is exactly the kind of model one GPU cannot hold and several GPUs can share. This chapter builds such a layer, measures what it costs, then deals its experts out over eight GPUs and follows the tokens as they travel to them and back.
+:::
+
+## A bigger model without a slower step
+
+@sec-memory counted where the parameters of a language model sit, and the answer was lopsided: most of them are in the feed-forward part of each layer, the three matrices that widen a token's vector from [D]{.dD} numbers to $F$ and narrow it back. That part is where a model stores much of what it knows, so the obvious way to make a model more capable is to make it wider.
+
+The trouble is that a feed-forward network is **dense**: every token is multiplied by every one of its weights. Make it eight times wider and each token costs eight times the arithmetic. The model has more room to store things, and every training step, and every answer it ever gives, is eight times slower in that part.
+
+Think of a newsroom. One way to cover more subjects is to hire a single editor who knows everything and reads every story from start to finish. A better way is to keep eight specialist desks, sport, finance, science and so on, and put someone at the front who glances at each story and hands it to the two desks that suit it. The newsroom now knows eight times as much. Each story still takes the time of two desks.
+
+A **mixture of experts**, usually shortened to MoE, is that newsroom built into a layer. It raises one question straight away, and the question is what this chapter is about. A model built this way has a great many parameters, and @sec-memory showed that training holds 16 bytes for every one of them, used or not. So the model outgrows a GPU quickly. But because each token touches only a small part of it, the model also comes apart along very clean lines. Those lines are where it gets split across GPUs.
+
+## What a mixture of experts is
+
+Take an ordinary layer and leave attention alone. Replace the one feed-forward network with $E$ smaller ones, each of the usual shape. These are the **experts**. In front of them put a **router**: a single matrix with [D]{.dD} rows and $E$ columns. Multiplying a token's vector by the router gives $E$ numbers, one **score** for each expert.
+
+The token then visits only the $k$ experts with the highest scores. This rule is called **top-k** routing, and $k$ is small, typically 1 or 2, while $E$ may be 8, 64 or more. Each chosen expert produces an answer, a vector of [D]{.dD} numbers. The answers are added up, each weighted by a **share**. The shares come from a softmax over the chosen scores only, which is a way of turning any $k$ scores into $k$ positive numbers that add up to 1, the highest score getting the largest share.
+
+::: {#fig-c10-dense-vs-moe}
+{{< include _generated/fig_c10_dense_vs_moe.html >}}
+
+A dense layer and a mixture of experts with $E$ = 4 and $k$ = 2. Each expert has the shape of the whole dense feed-forward network, and one token uses two of them.
+:::
+
+The whole of the routing fits in a few lines. The two that mention a `tilt` serve the last experiment of this chapter and do nothing until then.
+
+{{< include _generated/code_c10_route.html >}}
+
+Nobody tells the router what each expert is good at. Its matrix is learned along with everything else, and the experts come to specialise because of where the router sends tokens during training. In this chapter all the weights are random, which changes nothing about speed or memory. Those depend on the shapes.
+
+One word is worth fixing now, because the rest of the chapter counts in it. A **visit** is one token going to one expert. A batch of $N$ tokens makes $N * k$ visits, whatever $E$ is.
+
+## Eight tokens, four experts
+
+Before any real size, here is a layer small enough to read in full: {{< var c10.tiny.tokens >}} tokens, {{< var c10.tiny.experts >}} experts, and each token visits its top {{< var c10.tiny.top_k >}}. The first script builds it and prints what the router decided. It needs no GPU.
+
+{{< include _generated/out_c10_routing.html >}}
+
+::: {#fig-c10-routing}
+{{< include _generated/fig_c10_routing.html >}}
+
+The same scores as a table. Each row is a token, each column an expert, and the two highest scores in a row are that token's visits.
+:::
+
+Read one row of @fig-c10-routing. Token t0 gets four scores. The two highest belong to {{< var c10.tiny.t0_first >}} and {{< var c10.tiny.t0_second >}}, so those are the experts t0 visits, and the other two do no work for it at all. Its two shares add up to 1, and the expert with the higher score has the larger say in the answer.
+
+Now read down the columns, to the row marked "visits" at the foot of the figure. There are {{< var c10.tiny.tokens >}} * {{< var c10.tiny.top_k >}} = {{< var c10.tiny.visits >}} visits to hand out among {{< var c10.tiny.experts >}} experts, so a perfectly even router would give each expert {{< var c10.tiny.fair >}}. This one gives {{< var c10.tiny.busiest >}} {{< var c10.tiny.busiest_visits >}} visits and {{< var c10.tiny.quietest >}} only {{< var c10.tiny.quietest_visits >}}. Nothing forced it to be fair, and it was not. Hold on to that observation. On one GPU an uneven router is harmless. Once the experts live on different GPUs it becomes the main thing to worry about.
+
+## Memory follows every expert, arithmetic follows the active ones
+
+Count the parameters the way @sec-memory did, from the shape. A layer has $E$ experts with three [D]{.dD} by $F$ matrices each, a router of [D]{.dD} by $E$, and a scaling vector of [D]{.dD} numbers. With [L]{.dL} layers:
+
+$$\dP = \dL * (E * 3 * \dD * F + \dD * E + \dD)$$
+
+{{< include _generated/code_c10_count.html >}}
+
+The last lines of the tiny example's output apply this. The layer holds {{< var c10.tiny.parameters >}} parameters, nearly all of them in its experts. One token, though, is multiplied by the weights of its {{< var c10.tiny.top_k >}} experts and no others: {{< var c10.tiny.used >}} parameters. So there are two different sizes to keep apart:
+
+- what the model **holds** grows with $E$, the number of experts, and
+- what a token **uses** grows with $k$, the number it visits.
+
+That predicts something specific. The 16 bytes per parameter of @sec-memory apply to every expert, because every expert has weights, will receive gradients from whichever tokens visit it, and has its two running averages in the optimizer. Memory should follow $E$. The time of a step should follow $k$.
+
+Here is the forward pass that makes the second half true. The key is that an expert is only ever handed the rows that chose it.
+
+{{< include _generated/code_c10_moe_forward.html >}}
+
+The function lists every visit, sorts the list so that all of expert 0's visits come first, then expert 1's, and cuts it into $E$ pieces. Each expert runs once, on its own piece. The last line before the return puts things back: every answer is multiplied by its share and added into the row of the token it belongs to.
+
+To test the prediction, the second script trains three models for a few steps and measures each. All have [L]{.dL} = {{< var c10.layers >}} layers with [D]{.dD} = {{< var c10.width >}} and $F$ = {{< var c10.inner >}}, and all see {{< var c10.tokens >}} tokens in every step. Attention is left out of all three, since it is the same in each and would only blur the comparison.
+
+- **Dense**: one feed-forward network in each layer.
+- **Mixture of experts**: $E$ = {{< var c10.experts >}} experts in each layer, $k$ = {{< var c10.top_k >}}.
+- **Dense, {{< var c10.experts >}} times wider**: one feed-forward network with $F$ multiplied by {{< var c10.experts >}}, so that it has as many parameters as the mixture. This is the model the newsroom's all-knowing editor stands for.
+
+{{< include _generated/out_c10_dense.html >}}
+
+::: {#fig-c10-memory}
+{{< include _generated/fig_c10_memory.html >}}
+
+Memory held for weights, gradients and optimizer state by each model, measured on one GPU of the {{< var a100.name >}}.
+:::
+
+::: {#fig-c10-step}
+{{< include _generated/fig_c10_step.html >}}
+
+Time of one training step for the same three models on the same GPU.
+:::
+
+Start with memory. The line "weights, gradients, Adam" gives what is on the GPU once a step has finished and its activations are gone, beside 16 bytes times the parameter count. The mixture holds {{< var c10.mixture.state >}} GB against {{< var c10.dense.state >}} GB for the dense model: {{< var c10.state_ratio >}} times as much, for {{< var c10.param_ratio >}} times the parameters. In @fig-c10-memory the mixture and the wide dense model are the same height. Memory does not care that most experts sat idle for most tokens.
+
+Now time, in @fig-c10-step. The wide dense model takes {{< var c10.wide.step >}} ms for a step, {{< var c10.wide_step_ratio >}} times the dense model, because every token goes through all of it. The mixture, with the same number of parameters, takes {{< var c10.mixture.step >}} ms. That is {{< var c10.step_ratio >}} times the dense model, where the parameter count would have suggested {{< var c10.param_ratio >}}. The count of visits is the better guide: each token goes through $k$ = {{< var c10.top_k >}} experts, so the mixture does about twice the multiplying of the dense model. Whatever separates the measurement from that factor of two is the routing itself. Scoring the tokens, sorting the visits, gathering the rows for each expert and adding the answers back are all work that a dense layer never does.
+
+The "highest point" lines tell the same story for the activations, which are as wide as the network that produced them. The wide dense model keeps wide results for every token and peaks at {{< var c10.wide.peak >}} GB. The mixture keeps them only for the visits that happened, and peaks at {{< var c10.mixture.peak >}} GB.
+
+So the prediction holds. A mixture of experts buys the capacity of the wide model, pays for it in full in memory, and pays only a small part of it in time.
+
+## Dealing the experts out over GPUs
+
+The measurement leaves a model with an awkward shape. Its step is quick, so one GPU has plenty of computing power for it. Its state is large, so one GPU soon lacks the memory. With {{< var c10.experts >}} experts the state above is {{< var c10.mixture.state >}} GB. Real mixtures use far larger experts and more of them, and the 16 bytes apply to every one.
+
+The experts suggest their own remedy. Each expert is a self-contained network that shares no weights with the others, so nothing stops them living on different GPUs. This is **expert parallelism**. With [G]{.dG} GPUs:
+
+- each GPU holds $E$ / [G]{.dG} of the experts in every layer, with their gradients and optimizer state, and no part of any other expert,
+- each GPU holds a full copy of the router, which is tiny, and
+- each GPU starts the step with its own tokens, a different slice of the batch on each, as in data parallelism.
+
+Now a token is on one GPU and the expert it needs may be on another. Since each GPU has the router, it can decide where its own tokens must go without asking anyone. Then the tokens have to travel. A copy of the token's vector goes to the GPU that holds its expert, the expert runs there, and the answer travels back to where the token came from.
+
+Go back to the eight tokens and put them on {{< var c10.tiny.gpus >}} GPUs: two tokens and one expert on each, so that GPU 0 holds t0, t1 and expert E0, GPU 1 holds t2, t3 and E1, and so on. The end of the first script's output already worked out who must send what to whom.
+
+::: {#fig-c10-send-matrix}
+{{< include _generated/fig_c10_send_matrix.html >}}
+
+Rows of data each GPU sends to each other GPU for the tiny example. One row is one visit: a token's vector on its way to an expert.
+:::
+
+Each row of @fig-c10-send-matrix is a sender. GPU 0 has two tokens and therefore four visits to place, and the router has spread them over three GPUs. Only the visits on the diagonal need no travel, because the token already sits beside its expert: {{< var c10.tiny.staying >}} of the {{< var c10.tiny.visits >}}. The other {{< var c10.tiny.crossing >}} cross a link.
+
+Look at how irregular the table is. Every GPU sends something different to every other GPU, some pairs exchange nothing, and the column totals, which are the work each expert ends up with, range from {{< var c10.tiny.quietest_visits >}} to {{< var c10.tiny.busiest_visits >}}. An exchange of this kind is called an **all-to-all**. It is the odd one out among the collectives. When GPUs average their gradients, every GPU contributes a tensor of the same size and receives the same result, and the sizes are known before the program starts. In an all-to-all every pair of GPUs has its own amount to send, and the amounts are decided by the router, on the spot, from the data. They are different for every batch and every layer.
+
+That has a practical consequence. A GPU cannot receive rows without knowing how many are coming, so before any token moves, the GPUs have to tell each other the counts: each one announces a row of @fig-c10-send-matrix and learns a column.
+
+The animation plays the whole exchange for the eight tokens.
+
+::: {#fig-c10-exchange}
+{{< include _generated/anim_c10_exchange.html >}}
+
+One mixture-of-experts layer on four GPUs. Marigold marks data that has just crossed between GPUs.
+:::
+
+Two things in it deserve a second look. In the third frame each GPU lines its visits up in the order of the GPU they are bound for, because an all-to-all sends one contiguous block to each destination. And in the sixth frame the answers come back into exactly the slots their copies left from. That is not luck: the return trip is the same all-to-all with senders and receivers swapped, so each block returns to its origin in its original order. The GPU never has to work out which answer belongs to which token. It kept the list.
+
+## The layer in code
+
+Here is the layer as each GPU runs it. Every GPU executes the same function at the same time, on its own tokens.
+
+::: {#fig-c10-layer .column-page-right}
+{{< include _generated/panel_c10_layer.html >}}
+
+One expert-parallel layer. Blocks 2, 3 and 5 talk to the other GPUs. Blocks 1, 4 and 6 are the single-GPU layer, almost unchanged.
+:::
+
+**Block 2, the counts.** Experts are dealt out in order, so dividing an expert's number by the number of experts on each GPU gives the GPU it lives on. Counting the visits bound for each GPU gives `leaving`, this GPU's row of the table in @fig-c10-send-matrix. Each GPU then sends one of those numbers to every GPU, which is a small all-to-all of its own, and what comes back is `arriving`: this GPU's column.
+
+**Block 3, the outward exchange.** Two things travel: the number of the expert each row is meant for, and the rows themselves. The rows arrive grouped by the GPU that sent them, so block 4 first sorts them by expert, and after the experts have run it undoes the sort, so that the answers leave in the order the rows came.
+
+**Block 5, the return.** The same call with the two lists swapped. Then block 6 mixes the answers exactly as before.
+
+The exchange itself is one call to NCCL, the library that moves data between GPUs.
+
+{{< include _generated/code_c10_all_to_all.html >}}
+
+There is a trap here, and it is silent. Training needs gradients, and PyTorch works them out by recording every operation in the forward pass and replaying the record backward. It does not record `all_to_all_single`. As far as PyTorch can tell, the rows that arrive on a GPU are fresh data with no history. Use the call as it stands and the program runs without complaint, the loss comes out right, and no gradient ever reaches a token that left its GPU or an expert that served a visitor.
+
+So the exchange is wrapped in a function that tells PyTorch what its backward pass is.
+
+{{< include _generated/code_c10_exchange.html >}}
+
+The backward pass is worth reasoning out, because it is the same idea as the forward one. Going forward, a row left GPU A and arrived on GPU B. Going backward, GPU B works out the gradient for that row, and the only place the gradient is of use is GPU A, where the row was made. So the gradient of every row must travel back along the path the row took. That is the same all-to-all with the two count lists swapped, which is exactly what `backward` does. A training step therefore crosses the links four times in every layer: tokens out and answers back in the forward pass, then gradients of the answers out and gradients of the tokens back in the backward pass.
+
+One loose end remains. The experts exist once, but the router and the scaling vector exist as a copy on every GPU, and each copy sees only its own GPU's tokens. As in data parallelism, their gradients are added up across the GPUs after the backward pass, so that every copy takes the same update and the copies stay identical.
+
+## Is it still the same layer?
+
+Moving experts and shuffling rows changes where the arithmetic happens. It must not change the result. That claim is checked twice.
+
+The repository's tests check it without any GPU, by playing the GPUs with threads that pass rows to one another, for 1, 2, 4 and 8 of them, and for a router so lopsided that some GPUs receive nothing at all. The third script checks it on real GPUs. Every GPU builds its part of the split model and, beside it, the whole model. It runs both on the same tokens and compares every output and every gradient, in 64-bit numbers so that rounding cannot hide a real mistake.
+
+{{< include _generated/out_c10_same_g8.html >}}
+
+The largest difference anywhere is of the order of {{< var c10.check >}}. Numbers that small are the rounding of 64-bit arithmetic, which comes out differently when the same sums are done in a different order. The split layer and the whole layer are the same function.
+
+## What each GPU holds, and what the step costs
+
+Now the measurement, with the full-size model from the single-GPU comparison. On two GPUs, each holds {{< var c10.g2.experts_each >}} of the {{< var c10.experts >}} experts in every layer.
+
+{{< include _generated/out_c10_ep_g2.html >}}
+
+And on all eight, with one expert per layer on each.
+
+{{< include _generated/out_c10_ep_g8.html >}}
+
+::: {#fig-c10-scaling-memory}
+{{< include _generated/fig_c10_scaling_memory.html >}}
+
+Weights, gradients and optimizer state on each GPU as the same model is dealt out over more GPUs, measured on the {{< var a100.name >}}.
+:::
+
+| GPUs | Experts on each | State on each GPU | Tokens per step | Step time | In the exchanges |
+|---:|---:|---:|---:|---:|---:|
+| 1 | {{< var c10.experts >}} | {{< var c10.mixture.state >}} GB | {{< var c10.tokens >}} | {{< var c10.mixture.step >}} ms | none |
+| 2 | {{< var c10.g2.experts_each >}} | {{< var c10.g2.state >}} GB | {{< var c10.g2.tokens >}} | {{< var c10.g2.step >}} ms | {{< var c10.g2.exchange >}} ms |
+| 4 | {{< var c10.g4.experts_each >}} | {{< var c10.g4.state >}} GB | {{< var c10.g4.tokens >}} | {{< var c10.g4.step >}} ms | {{< var c10.g4.exchange >}} ms |
+| 8 | {{< var c10.g8.experts_each >}} | {{< var c10.g8.state >}} GB | {{< var c10.g8.tokens >}} | {{< var c10.g8.step >}} ms | {{< var c10.g8.exchange >}} ms |
+
+Take memory first, since it is what the method is for. Each time the number of GPUs doubles, the state on each GPU halves: {{< var c10.mixture.state >}} GB on one GPU, {{< var c10.g2.state >}} GB on two, {{< var c10.g4.state >}} GB on four and {{< var c10.g8.state >}} GB on eight. The measured values agree with 16 bytes for every parameter a GPU holds. Nothing is duplicated except the router and the scaling vector, which every GPU keeps in full and which are too small to see at this scale.
+
+Now time. Remember that every GPU brings its own {{< var c10.tokens >}} tokens, so the step on eight GPUs is doing eight times the work of the step on one. One GPU needed {{< var c10.mixture.step >}} ms for {{< var c10.tokens >}} tokens. Eight GPUs need {{< var c10.g8.step >}} ms for {{< var c10.g8.tokens >}}. That is {{< var c10.g8.speedup >}} times as many tokens per second from eight times the GPUs. The step barely changes because each GPU's share of the work barely changes: with an even router, every GPU still serves about as many visits as it has of its own. The exchanges add a little. Against that, a GPU that runs one expert on one large block of rows works slightly more efficiently than a GPU that runs eight experts on eight small blocks, and on this machine the two effects roughly cancel.
+
+The highest point of memory in a step falls by less than the state does, from {{< var c10.mixture.peak >}} GB on one GPU to {{< var c10.g8.peak >}} GB on eight. Expert parallelism divides the parameters. It does not divide the activations: each GPU still holds the intermediate results of a full GPU's worth of visits, and the rows waiting to be sent or just received take room of their own.
+
+::: {#fig-c10-scaling-time}
+{{< include _generated/fig_c10_scaling_time.html >}}
+
+Time of a training step as GPUs are added, each with its own {{< var c10.tokens >}} tokens, and the part of it spent inside the exchanges.
+:::
+
+And the price. In one step on eight GPUs, {{< var c10.g8.crossing >}} GB crossed between GPUs, {{< var c10.g8.crossing_each >}} GB sent by each. At the {{< var c10.link >}} GB per second that @sec-cluster measured between two GPUs of this machine, moving that much is about {{< var c10.g8.wire_ms >}} ms of pure transfer. For one extra step the script swaps in a version of `all_to_all` with a stopwatch around it:
+
+{{< include _generated/code_c10_watched.html >}}
+
+It found {{< var c10.g8.exchange >}} ms inside the exchanges, {{< var c10.g8.exchange_share >}}% of the step. The stopwatch's figure is the larger of the two, and it should be. An all-to-all is not one large copy. It is a small copy for every ordered pair of GPUs, each with its own start-up cost, and a GPU that reaches the exchange before the others has to wait inside it until they are ready.
+
+The reason the price is modest here is worth spelling out, because it is the whole economics of the method. A visit moves a row of [D]{.dD} numbers four times in a step: {{< var c10.width >}} numbers of 4 bytes, {{< var c10.row_kb >}} kilobytes in all. The expert that receives it multiplies it by 3 * [D]{.dD} * $F$ weights, about {{< var c10.expert_m >}} million of them, forward and then backward. Moving a row is cheap next to working on it. That balance is not guaranteed. With small experts, or with arithmetic in 16-bit numbers, which @sec-cluster found to be many times faster on these GPUs while the links stay as they are, the exchange takes a larger share of a shorter step.
+
+## When the router has favourites
+
+Everything so far used a router that treats the experts roughly alike. The eight-token example already showed that nothing obliges it to, and a router in training has a known bad habit: an expert that happens to do well early gets more tokens, so it gets more training, so it does better still. Left alone, a few experts end up with most of the traffic.
+
+On one GPU that wastes the idle experts and nothing more. With expert parallelism the experts are on different GPUs, so an uneven router means uneven GPUs. To see what that costs, the fifth script puts a thumb on the scale. It adds a fixed number, the **tilt**, to the score of expert 0 for every token, and times the step for several tilts on {{< var c10.skew_gpus >}} GPUs.
+
+{{< include _generated/out_c10_skew.html >}}
+
+::: {#fig-c10-skew-visits}
+{{< include _generated/fig_c10_skew_visits.html >}}
+
+Visits each GPU has to serve in the first layer at the strongest tilt. GPU 0 holds the favoured expert.
+:::
+
+::: {#fig-c10-skew-time}
+{{< include _generated/fig_c10_skew_time.html >}}
+
+Step time on {{< var c10.skew_gpus >}} GPUs as the router leans further towards expert 0. The model, the tokens and the GPUs are the same throughout.
+:::
+
+With no tilt, each expert receives close to the {{< var c10.even_visits >}} visits of an even split. At the strongest tilt expert 0 receives {{< var c10.worst.expert0 >}}, which is {{< var c10.worst.share >}}% of all visits. It cannot go above half, because a token visits two different experts and only one of them can be expert 0. The GPU that holds it now serves {{< var c10.worst.busiest >}} times its fair share, as @fig-c10-skew-visits shows, and the step takes {{< var c10.worst.step >}} ms where it took {{< var c10.even.step >}} ms: {{< var c10.worst.slower >}} times as long.
+
+Notice who pays. The other GPUs have less to do than before, because the visits expert 0 gained were taken from their experts. They finish early, and then they sit in the return exchange waiting for GPU 0. A step in expert parallelism lasts as long as its busiest GPU, so one overloaded GPU slows all of them down.
+
+Memory is uneven in the same way. A GPU must keep the activations of every row it serves, so the busy GPU's highest point rises to {{< var c10.worst.peak >}} GB in this run while the least loaded GPU peaks at {{< var c10.worst.quiet_peak >}} GB. The experts' weights are divided perfectly evenly the whole time. Push the imbalance further, or use larger batches, and the favoured GPU runs out of memory while its neighbours have room to spare.
+
+## Teaching the router to be fair
+
+This is why a mixture of experts is not trained with the router left to itself. The standard remedy is a **balance loss**, also called an auxiliary or load-balancing loss: a second term added to the training loss that is small when the experts are used evenly and large when they are not.
+
+There is a difficulty to get round first. The obvious thing to penalise is the count of visits each expert received, but a count has no gradient. Nudging the router's weights a little does not change a count until some token flips from one expert to another, so the optimizer gets no signal from it. The usual construction therefore multiplies two quantities for each expert. One is the count, as a fraction of the tokens. The other is the router's average preference for that expert, a softmax over all $E$ scores averaged over the batch, which is smooth and does have a gradient.
+
+{{< include _generated/code_c10_balance_loss.html >}}
+
+Read the last line as a price list. Each expert's preference is multiplied by how busy it is, so the optimizer can lower the loss most by reducing its preference for the busiest experts, which moves tokens away from them. When every expert is equally busy the sum comes to exactly $k$. A router with favourites scores higher, up to $E$ if it sent everything to the same few experts with full confidence.
+
+The last script trains one small layer for {{< var c10.balance.steps >}} steps, once without this term and once with it at a weight of {{< var c10.balance.alpha >}} beside the main loss. Its tokens all share a common part, as real token vectors do, and that alone gives a fresh router favourites: before any training the busiest expert has {{< var c10.balance.start_max >}} visits and the quietest {{< var c10.balance.start_min >}}, where an even split would be {{< var c10.balance.even >}}.
+
+{{< include _generated/out_c10_balance.html >}}
+
+::: {#fig-c10-balance}
+{{< include _generated/fig_c10_balance.html >}}
+
+Visits per expert from one batch of {{< var c10.balance.tokens >}} tokens after {{< var c10.balance.steps >}} training steps, without the balance loss and with it. The horizontal line is an even share, {{< var c10.balance.even >}} visits.
+:::
+
+Without the balance loss the router does not drift back towards fairness. It gets worse. After training, {{< var c10.balance.without_idle >}} of the {{< var c10.balance.experts >}} experts receive almost nothing, and the busiest takes {{< var c10.balance.without_ratio >}} times an even share. This is the collapse that the tilt of the previous section imitated by hand, arrived at by training alone. With the balance loss, every expert ends between {{< var c10.balance.with_min >}} and {{< var c10.balance.with_max >}} visits, and the busiest is at {{< var c10.balance.with_ratio >}} times an even share.
+
+One caution about what this shows. The main loss here is a stand-in with random data, so the run demonstrates that the term steers the router, and says nothing about how much evenness a real task can afford. In practice the weight is kept small, so that the router is nudged towards an even spread without being forbidden to prefer the right expert.
+
+A balance loss works on averages, over many steps. It does not stop one unlucky batch from overloading a GPU, so it is usually paired with a hard limit. Each expert is given a **capacity**: the even share of visits multiplied by a **capacity factor** a little above 1. Visits beyond the capacity are **dropped**, which means the token simply goes without that expert's answer, or they are passed to the token's next choice. The limit fixes the size of every buffer in advance and puts a ceiling on each GPU's time and memory. Its price is that some work is thrown away.
+
+Three further variations are worth knowing by name. **Noisy gating** adds a little random noise to the scores during training, so that tokens near a boundary try different experts and the router does not lock in its early habits. **Shared experts** are experts that every token visits, beside the routed ones. They hold what all tokens need, they involve no routing, and under expert parallelism they are simply copied to every GPU. And the choice of $k$ is a communication setting as much as a modelling one: every visit is a row sent out and a row sent back, so going from $k$ = 1 to $k$ = 2 doubles the volume of every all-to-all.
+
+## Where expert parallelism fits
+
+Expert parallelism only divides the experts. The rest of the model, attention above all, still has to be handled some other way, so in practice it is one ingredient of several. It already contains data parallelism, since every GPU starts with its own tokens and the router's copies are kept identical by summing their gradients. It takes the place of tensor parallelism inside the feed-forward part: where a dense feed-forward network would have its matrices cut into slices across GPUs, a mixture is cut between whole experts. Attention can still be split by tensor parallelism, the layers by pipeline parallelism, and a long sequence by context parallelism, each along its own dimension.
+
+The trade expert parallelism itself makes is this. It divides the largest part of a mixture-of-experts model cleanly over the GPUs while each GPU processes its own tokens. It pays with four exchanges per layer whose sizes are set by the data, and with a step time that is hostage to the router's fairness.
+
+## Check yourself
+
+Decide on an answer before opening each one.
+
+::: {.callout-note collapse="true" title="A layer has 16 experts and each token visits 2. Compared with a dense layer of the same expert size, what happens to memory and to the arithmetic per token?"}
+Memory for the feed-forward part is about 16 times larger, because weights, gradients and optimizer state exist for all 16 experts. The arithmetic per token is about twice as large, because a token is multiplied only by the 2 experts it visits.
+:::
+
+::: {.callout-note collapse="true" title="Why must the GPUs exchange counts before they exchange tokens?"}
+In an all-to-all every pair of GPUs sends a different number of rows, and the router decides those numbers from the data in each batch. A GPU cannot make room for rows, or know where one sender's rows end and the next one's begin, until it has been told how many each GPU is sending.
+:::
+
+::: {.callout-note collapse="true" title="The exchange is written with a plain call to all_to_all_single. The loss looks normal. What is wrong?"}
+PyTorch does not record that call, so the backward pass stops at it. Experts get no gradient from tokens that came from other GPUs, and nothing before the layer gets a gradient through visits that left. The exchange has to be wrapped so that its backward pass sends each row's gradient back to the GPU the row came from.
+:::
+
+::: {.callout-note collapse="true" title="Find the flaw: with one expert on each of eight GPUs, every GPU does an eighth of the work."}
+Only if the router sends an eighth of the visits to each expert, and nothing makes it do so. The GPU that holds a favoured expert receives more rows, takes longer and needs more memory for activations, and every other GPU waits for it in the return exchange. The memory for the experts is divided evenly. The work is divided by the router.
+:::
+
+## What to remember
+
+- A mixture-of-experts layer replaces one feed-forward network with $E$ experts and a router that sends each token to the $k$ with the highest scores.
+- Memory follows $E$: all experts cost 16 bytes per parameter in training. The time of a step follows $k$: a token is multiplied only by the experts it visits.
+- Expert parallelism places the experts on different GPUs. Each GPU routes its own tokens, sends them to the GPUs that hold their experts, and gets the answers back in the same order.
+- That exchange is an all-to-all, the collective in which every pair of GPUs sends a different amount, decided by the data. It runs four times per layer in a training step, and its backward pass is the same exchange in reverse.
+- The experts' memory divides evenly over the GPUs. The work divides the way the router sends tokens, so a router with favourites makes one GPU slow and the others wait.
+- A router left alone grows favourites. A balance loss steers it towards an even spread, and a capacity puts a hard ceiling on what any one expert accepts.
