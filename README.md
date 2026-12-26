@@ -1,5 +1,7 @@
 # Distributed Training at Scale
 
+**Read the book: <https://debnsuma.github.io/distributed-training-at-scale/>** ([PDF](https://debnsuma.github.io/distributed-training-at-scale/Distributed-Training-at-Scale.pdf))
+
 Distributed LLM training, from first principles. A book with code you can run: every idea is
 explained with a diagram, the maths behind it, and a short script that measures it on real GPUs.
 

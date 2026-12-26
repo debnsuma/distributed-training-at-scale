@@ -8,8 +8,8 @@
     "python": "3.12.3"
   },
   "buffer_mb": 256,
-  "host_to_gpu": 54.90507801531048,
-  "gpu_to_host": 54.84787655919274,
+  "host_to_gpu": 54.89837805447047,
+  "gpu_to_host": 54.90376008480496,
   "gpu_to_gpu": null,
   "matrix": []
 }

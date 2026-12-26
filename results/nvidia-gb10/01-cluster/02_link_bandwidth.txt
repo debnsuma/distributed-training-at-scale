@@ -1,4 +1,4 @@
 host -> gpu0:   54.9 GB/s
-gpu0 -> host:   54.8 GB/s
+gpu0 -> host:   54.9 GB/s
 
 One GPU: no links between GPUs to measure.
