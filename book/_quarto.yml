@@ -24,6 +24,7 @@ book:
     - 06-tensor-parallelism.qmd
     - 07-sequence-parallelism.qmd
     - 08-context-parallelism.qmd
+    - 09-pipeline-parallelism.qmd
     - 10-expert-parallelism.qmd
 
 format:

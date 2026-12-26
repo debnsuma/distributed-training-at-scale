@@ -1,0 +1,310 @@
+# Pipeline parallelism {#sec-pipeline}
+
+::: lede
+A model is a chain of layers, and a chain can be cut. Put the first layers on one GPU, the next on a second, and so on, and no GPU has to hold the whole model any more. The price is that the GPUs now form an assembly line, and an assembly line is only as good as its timetable. This chapter builds the line, writes three timetables for it, and measures what each one costs in time and in memory.
+:::
+
+## A model too deep for one GPU
+
+@sec-memory ended at a wall. Training holds 16 bytes for every parameter: the weight, its gradient, and two running averages for the optimizer. That bill is fixed by the size of the model. A smaller batch does not shrink it, and neither does a faster GPU. When the bill is larger than the memory of one GPU, the model has to be divided.
+
+The most direct way to divide it follows from how a model is built. A language model is a stack of layers. The first layer turns tokens into vectors, each block after it reads the output of the one before, and the last layer turns the final vectors into a prediction. Every layer talks only to its two neighbours. Nothing in layer 3 ever needs to see layer 17.
+
+So cut the stack. With [G]{.dG} GPUs, give the first GPU the first [L]{.dL} / [G]{.dG} layers, the second GPU the next [L]{.dL} / [G]{.dG}, and so on down the model. Each GPU then holds about 1 / [G]{.dG} of the weights, and with them 1 / [G]{.dG} of the gradients and of the optimizer state. This is **pipeline parallelism**, and each GPU's group of layers is called a **stage**.
+
+The picture to keep in mind is a car factory. One craftsman building a whole car alone needs every tool at his bench. An assembly line gives each station a few of the tools and passes the car along. Whether the line is *fast* is a separate question, and it depends on how many cars are on the line at once. Most of this chapter is about that question.
+
+## What crosses a cut
+
+Before worrying about speed, look at what the stages have to say to each other, because it is remarkably little.
+
+Take a tiny model of 8 layers on 4 GPUs, two layers each. GPU 0 runs layers 1 and 2 and produces an output. The only thing GPU 1 needs in order to run layers 3 and 4 is that output. It does not need GPU 0's weights, or the input GPU 0 started from, or anything GPU 0 computed along the way. One tensor crosses the cut: the **activation** that the last layer of one stage hands to the first layer of the next. For a batch of [B]{.dB} sequences of [S]{.dS} tokens in a model of width [D]{.dD}, it holds [B]{.dB} * [S]{.dS} * [D]{.dD} numbers, however many layers sit on either side.
+
+The backward pass is the mirror image. @sec-memory described how it walks from the last layer to the first, computing a gradient for every weight. When it reaches the first layer of a stage it has, as a by-product, the gradient of the loss with respect to the *input* of that stage, which says how the loss would change if the incoming activation were slightly different. That is exactly what the previous stage needs in order to continue the walk through its own layers. So one tensor crosses the cut in the other direction too, with the same shape as the activation.
+
+::: {#fig-c09-split}
+{{< include _generated/fig_c09_split.html >}}
+
+The model of this chapter, {{< var c09.layers >}} layers split over {{< var c09.gpus >}} GPUs. Each GPU holds its own layers and nothing else. The marigold squares are the only data that ever travels between GPUs.
+:::
+
+That is the whole protocol: one activation forward, one gradient back, per cut. No weight ever leaves its GPU. Each stage even runs its own optimizer, because updating a weight needs only that weight, its gradient and its optimizer state, and all three live on the same GPU.
+
+The model used in this chapter has an embedding, {{< var c09.blocks >}} blocks of width {{< var c09.width >}} and an output head, {{< var c09.millions >}} million parameters in all. It is written as a plain list of layers, so cutting it is a matter of choosing where each slice of the list ends:
+
+{{< include _generated/code_c09_split.html >}}
+
+With 4 GPUs each stage gets {{< var c09.blocks_per_gpu >}} blocks. The embedding rides with the first stage and the head with the last, so the split is slightly uneven: between {{< var c09.per_gpu_min >}} and {{< var c09.per_gpu_max >}} million parameters on each GPU. Keep that unevenness in mind. It comes back when the clock is running.
+
+A stage needs two operations, and they are the forward and backward halves of an ordinary training step with the two crossing tensors made explicit.
+
+{{< include _generated/code_c09_stage.html >}}
+
+Three details in this short listing carry the method. In `forward`, the line `came_in.requires_grad_()` tells PyTorch to treat the incoming activation as something to compute a gradient for, as if it were a weight. That is what makes the gradient to send back appear in `came_in.grad` after the backward pass. The line `self.held[i] = (came_in, out)` keeps the output of microbatch `i`, and with it every intermediate result of this stage's layers, alive until the backward pass comes for it. And in `backward`, `out.backward(gradient)` starts the backward walk not from a loss but from the gradient that arrived from the next stage. Only the last stage has a real loss to start from.
+
+Before splitting anything, here is the model whole, on one GPU. This run is the yardstick for the rest of the chapter: the speed to beat and the memory to divide. It processes a step as {{< var c09.one_m >}} small batches of {{< var c09.sequences >}} sequences each, one after another, adding up their gradients before a single update of the weights. Why a step is fed in small pieces will become clear in a moment.
+
+{{< include _generated/out_c09_one_gpu.html >}}
+
+Three numbers are worth carrying forward. Between steps the GPU holds {{< var c09.one_floor_gb >}} GB, which is the 16 bytes per parameter of @sec-memory to the last digit shown. A backward pass takes about {{< var c09.back_over_forward >}} times as long as a forward pass. And one activation at a cut is {{< var c09.boundary_mb >}} MB, a tiny fraction of what the GPU holds.
+
+## One item on the assembly line
+
+Now split the model over 4 GPUs and push a batch through in the obvious way. GPU 0 runs its layers and passes the activation on. GPU 1 runs its layers and passes it on. When GPU 3 has computed the loss, the backward pass returns the same way: GPU 3, then 2, then 1, then 0.
+
+Draw this as a timetable, with one row for each GPU and time running to the right. Call the time one stage needs for one pass a **tick**. In the timetables of this chapter, `F0` is the forward pass of batch 0 on some stage, `B0` is its backward pass, and an empty cell means the GPU has nothing it can do.
+
+::: {#fig-c09-naive}
+{{< include _generated/fig_c09_naive.html >}}
+
+Four batches sent through the pipeline one at a time. Read down any column: one GPU is working and three are waiting.
+:::
+
+The timetable makes the problem impossible to miss. A batch occupies exactly one stage at a time, so in every tick exactly one GPU is busy. With 4 GPUs, each of them is idle three quarters of the time. This is an assembly line with a single car on it: every station but one is standing around.
+
+So the plain split buys memory and nothing else. Each GPU holds a quarter of the model, which may be the difference between training and not training at all, but the four GPUs together do the work of one.
+
+## Microbatches: filling the line
+
+A real assembly line does not wait for one car to be finished before starting the next. As soon as the first station has passed a car on, it starts another.
+
+A pipeline can do the same if the batch is cut into smaller pieces. Split a batch of 32 sequences into 8 **microbatches** of 4 sequences each. GPU 0 runs microbatch 0 and passes it on, then immediately starts microbatch 1 while GPU 1 works on microbatch 0. After a few ticks every GPU has a microbatch of its own.
+
+Does cutting the batch change what is learned? It does not. The loss of a batch is the average of the losses of its examples, so the gradient of the batch is the average of the gradients of its microbatches. Each stage simply lets the gradients of the microbatches add up, and updates its weights once, after the last one. This is called **gradient accumulation**, and it is why the one-GPU baseline above was fed its step in pieces: the two runs do the same arithmetic.
+
+The simplest timetable built on this idea is **fill and drain**, also known as the GPipe schedule or as all-forward-all-backward. Every stage runs the forward passes of all the microbatches, one after another, which fills the pipeline. Then every stage runs all the backward passes, which drains it.
+
+::: {#fig-c09-fill-drain}
+{{< include _generated/anim_c09_fill_drain.html >}}
+
+Fill and drain with 4 GPUs and 8 microbatches. The squares on the right count the microbatches whose activations each GPU is holding at that moment.
+:::
+
+Step through the animation and watch the grid first. The forward passes form a staircase, because microbatch 0 needs three ticks to reach GPU 3. The backward passes form the mirror staircase. In between, in the middle of the grid, every GPU is busy on every tick. The first script of the chapter, which needs no GPU, prints the same timetables for all three ways of running the line, with `--` for an idle tick:
+
+{{< include _generated/out_c09_timetable.html >}}
+
+## The bubble
+
+The grey cells have not disappeared. They have been pushed to the corners: GPU 3 waits at the start for the first microbatch to arrive, GPU 0 waits in the middle for the first gradient to come back, and at the end the early finishers wait for the rest. Together these idle cells are called the **bubble**, and its size can be worked out by counting.
+
+::: {#fig-c09-bubble}
+{{< include _generated/fig_c09_bubble.html >}}
+
+Fill and drain with 4 microbatches. The marigold cells are the bubble: time in which a GPU is switched on, holding its share of the model, and doing nothing.
+:::
+
+Count along the top row of @fig-c09-bubble. With $M$ microbatches, GPU 0 runs $M$ forward passes. Its last microbatch then needs [G]{.dG} - 1 more ticks to travel down to the last GPU. So the forward half of the step lasts $M$ + [G]{.dG} - 1 ticks, and the backward half lasts the same. In that time every GPU does $M$ forward and $M$ backward passes. The share of time a GPU spends working is therefore $M$ out of $M$ + [G]{.dG} - 1, and the rest is the bubble:
+
+$$\text{idle share} = \frac{\dG - 1}{M + \dG - 1}$$
+
+For the figure, [G]{.dG} = 4 and $M$ = 4: a step takes {{< var c09.tt_fill_drain_ticks >}} ticks, each GPU works for 8 of them, and 3 / 7 of the time, {{< var c09.tt_fill_drain_idle >}}%, is bubble. The bottom of the script's output evaluates the formula for other values of $M$ and counts the idle cells of the simulated timetable beside it. The two agree everywhere. In clock time, if a forward pass of one stage takes $t_f$ and a backward pass $t_b$, every GPU loses ([G]{.dG} - 1) * ($t_f$ + $t_b$) in each step, however many microbatches the step has.
+
+The formula says how to shrink the bubble: make $M$ large compared with [G]{.dG}. The [G]{.dG} - 1 ticks of filling and draining are a fixed cost per step, and more microbatches spread that cost thinner. With 4 GPUs, 8 microbatches leave 27% idle and 32 leave 9%. It also says what a pipeline can hope for in speed. If the stages are equal, a tick of the pipeline is 1 / [G]{.dG} of a pass through the whole model, and so the pipeline beats one GPU by at most
+
+$$\text{speed-up} = \dG * \frac{M}{M + \dG - 1}$$
+
+which is [G]{.dG} only when the bubble is gone. For the single item of the previous section, send $M$ batches one at a time and the same counting gives an idle share of ([G]{.dG} - 1) / [G]{.dG} and a speed-up of exactly 1, as the timetable showed.
+
+## What fill and drain does to memory
+
+So use many microbatches. The trouble is on the right-hand side of the animation in @fig-c09-fill-drain.
+
+@sec-memory showed that a forward pass must keep the output of every layer until the backward pass has used it. In fill and drain, a stage runs the forward pass of *every* microbatch before the backward pass of *any*. At the turn from filling to draining, each GPU is holding the activations of all $M$ microbatches at once. Frame 4 of the animation shows that moment: four rows of eight squares.
+
+This puts the two goals in direct conflict. A small bubble needs a large $M$. But with fill and drain, activation memory grows in proportion to $M$, and activation memory was the reason, in @sec-memory, that a batch had to be kept small in the first place.
+
+## One forward, one backward
+
+Look again at GPU 3 in the fill-and-drain timetable. After its first tick of work it has everything it needs to run the backward pass of microbatch 0: the activations and the loss. It runs seven more forward passes first, only because the timetable says so, and every one of them piles more activations into memory.
+
+The **one forward, one backward** schedule, written **1F1B**, changes that single decision. A stage runs a backward pass as soon as one is available, and after each backward pass it admits one new forward pass. The last GPU therefore alternates from its very first microbatch. The GPUs before it must run a little ahead, just far enough to keep the stages after them supplied: GPU 0 of 4 runs four forward passes before its first gradient returns, GPU 1 three, GPU 2 two.
+
+::: {#fig-c09-1f1b}
+{{< include _generated/anim_c09_1f1b.html >}}
+
+The 1F1B schedule with the same 4 GPUs and 8 microbatches. A backward pass frees a microbatch before the next forward pass adds one, so the stacks of squares stop growing.
+:::
+
+The whole schedule fits in one short function. Each stage is handed a list of jobs, and the three schedules differ only in the order of that list:
+
+{{< include _generated/code_c09_order.html >}}
+
+Two things in the animation deserve a second look. The first is the last frame: the step takes 22 ticks, the same as fill and drain. 1F1B does not shrink the bubble. It rearranges the same work, and the formula of the previous section holds for both schedules, which is why the script's table could count either one.
+
+The second is the column of squares. GPU 0 holds four microbatches at most, GPU 1 three, GPU 2 two and GPU 3 one, and those numbers do not depend on $M$. In general stage $s$, counting from zero, holds at most [G]{.dG} - $s$ microbatches. The memory that fill and drain made proportional to the number of microbatches is now bounded by the number of stages. That removes the conflict: $M$ can be raised until the bubble is small, and activation memory stays where it was.
+
+## Driving a real pipeline
+
+Now run it on real GPUs. One process is started for each GPU. `torchrun`, the launcher that comes with PyTorch, starts [G]{.dG} copies of the same script, and each copy is told its **rank**, a number from 0 to [G]{.dG} - 1. Rank $r$ builds stage $r$ on GPU $r$, asks `stage_order` for its own list of jobs, and works through it. No process is in charge. Each one knows only its own list, and the timetable emerges from the fact that a job cannot start until its input has arrived.
+
+::: {#fig-c09-step .column-page-right}
+{{< include _generated/panel_c09_step.html >}}
+
+One training step, as seen by one stage. The loop runs once for each job in the list the schedule gave it.
+:::
+
+Blocks 2 and 3 are the `forward` and `backward` shown earlier. Block 1, the exchange of messages, is where pipelines go wrong, and it needs care.
+
+A message between two GPUs here is a meeting, not a letter. The sender cannot drop the tensor off and walk away: the call returns only when the neighbour has come to receive it. Most of the time that is harmless. A stage hands over the result of its last job, then waits for the input of its next one, in two calls.
+
+Now consider GPU 1 in the middle of 1F1B. It has just finished a forward pass and wants to hand the activation to GPU 2. Then it wants a gradient back from GPU 2 for its next job, a backward pass. At that same moment GPU 2 has just finished a backward pass and wants to hand that very gradient to GPU 1, and then to collect the activation. Each is standing at the door holding something for the other, waiting for the other to put out its hands. Neither call ever returns. This is a **deadlock**, and a job caught in one does not crash. It sits there, with every GPU reporting full activity, for ever.
+
+The cure is to make both transfers in a single call, `dist.batch_isend_irecv`, which takes a list of sends and receives and carries them out together. Both GPUs make the mirror-image call, and the two tensors pass each other on the link.
+
+{{< include _generated/code_c09_exchange.html >}}
+
+It would be convenient if every hand-over could simply use the combined call. It cannot. A combined call is matched against whatever the neighbour is doing, and it completes only if the neighbour's call mirrors it. A version of `run_step` that combined every send with the following receive hung on this machine at the first turn from forward to backward passes, where a stage is sending to one neighbour's ordinary receive while waiting on the other. So the schedule works out in advance which hand-overs are the crossing kind, where the neighbour produces what this stage wants before it reaches the job that takes what this stage has, and `run_step` uses the combined call for exactly those.
+
+## The same gradients
+
+A pipeline is a rearrangement of the computation, not an approximation of it. Every microbatch passes through every layer exactly as it would on one GPU. That claim is cheap to make and easy to check, so the next script checks it. Each rank computes the gradients of the whole model on its own GPU, for the same {{< var c09.grad_m >}} microbatches, and compares them with what the pipeline left on its stage under each schedule.
+
+{{< include _generated/out_c09_gradients.html >}}
+
+Read the two right-hand columns. The largest gradient on any GPU is about {{< var c09.grad_largest >}}. {{< var c09.grad_verdict >}}
+
+{{< var c09.grad_yardstick >}}
+
+## What the clock says
+
+The last script times a training step under each schedule for 4, 8, 16 and 32 microbatches. For each run it reports the step time, the speed-up over the whole model on one GPU processing the same microbatches, the limit the bubble formula allows, the share of time the GPUs were measured idle beside the share the formula predicts, and the most activation memory each GPU held.
+
+{{< include _generated/out_c09_measure.html >}}
+
+### One at a time
+
+The first block is the single item on the line. Whatever the number of microbatches, the step is no faster than on one GPU: the speed-up with 8 microbatches is {{< var c09.naive_m8.speedup >}}. Four GPUs were idle {{< var c09.naive_m8.idle >}}% of the time, against the {{< var c09.naive_m8.formula >}}% the timetable predicts. What the split did buy is near the end of the output: GPU 0 holds {{< var c09.floor_gb >}} GB of weights, gradients and optimizer state, {{< var c09.floor_share >}}% of what the whole model needed.
+
+### Fill and drain, and 1F1B
+
+::: {#fig-c09-speedup}
+{{< include _generated/fig_c09_speedup.html >}}
+
+Speed-up of the 4-GPU pipeline over one GPU under 1F1B, beside the limit set by the bubble. Measured on the {{< var a100.name >}}.
+:::
+
+With microbatches in flight the line comes alive. Under 1F1B the speed-up is {{< var c09.ofob_m4.speedup >}} with 4 microbatches, {{< var c09.ofob_m8.speedup >}} with 8, {{< var c09.ofob_m16.speedup >}} with 16 and {{< var c09.ofob_m32.speedup >}} with 32. The shape is the shape the formula promised: each doubling of $M$ thins the bubble and the speed-up climbs towards 4 without reaching it.
+
+::: {#fig-c09-idle}
+{{< include _generated/fig_c09_idle.html >}}
+
+The share of time the four GPUs spent idle under fill and drain: the bubble formula, and the measurement.
+:::
+
+The two schedules are also as fast as each other, as the timetables said they would be: with 32 microbatches a step takes {{< var c09.fd_m32.step >}} ms under fill and drain and {{< var c09.ofob_m32.step >}} ms under 1F1B.
+
+The idle column needs a closer look. With 4 microbatches the GPUs were idle {{< var c09.fd_m4.idle >}}% of the time, where the formula says {{< var c09.fd_m4.formula >}}%. With 32 they were idle {{< var c09.fd_m32.idle >}}%, where the formula says {{< var c09.fd_m32.formula >}}%. The bubble shrinks as promised, but the measurement sits above the formula, and the gap matters more as the bubble itself gets small.
+
+The formula assumed that every stage takes the same time, and these stages do not. The last GPU carries the output head and the loss on top of its blocks. In the 32-microbatch step it computed for {{< var c09.busy_max >}} ms, while the least loaded GPU computed for {{< var c09.busy_min >}} ms: {{< var c09.busy_extra >}}% more work in the same step. An assembly line moves at the pace of its slowest station. The faster GPUs finish each microbatch early and then stand waiting for the slow one to take it.
+
+That suggests a sharper prediction than the formula. If the slowest stage sets the pace, a step should last ($M$ + [G]{.dG} - 1) / $M$ times the working time of that stage. For 32 microbatches that comes to {{< var c09.pace_m32 >}} ms. The measured step is {{< var c09.ofob_m32.step >}} ms. The lesson for anyone cutting a model into stages is to balance them by time, not by the number of layers: here the embedding and the head make the two end stages heavier than the middle ones, and it is the heavier end that the whole line waits for.
+
+### Memory
+
+::: {#fig-c09-memory}
+{{< include _generated/fig_c09_memory.html >}}
+
+The most activation memory GPU 0 held during a step. Fill and drain grows with the number of microbatches. 1F1B does not.
+:::
+
+The memory columns show the difference between the two schedules as plainly as a measurement can. Under fill and drain, the activations held on GPU 0 go from {{< var c09.fd_m4.act0 >}} GB with 4 microbatches to {{< var c09.fd_m32.act0 >}} GB with 32, doubling each time $M$ doubles. Under 1F1B the same GPU holds {{< var c09.ofob_m4.act0 >}} GB with 4 microbatches and {{< var c09.ofob_m32.act0 >}} GB with 32. The 1F1B rows also show the staircase from the animation: GPU 0 holds the most and GPU 3, which never has more than one microbatch in hand, the least.
+
+## What crosses the network
+
+Every method in this book pays for what it saves in communication, and @sec-cluster measured the currency: about {{< var a100.gpu_to_gpu >}} GB per second between two GPUs of this machine. So what does a pipeline send?
+
+::: {#fig-c09-network}
+{{< include _generated/fig_c09_network.html >}}
+
+Megabytes on the move in one training step. A single pipeline message, every message that crosses one cut in a step of 8 microbatches, and, for comparison, one copy of the model's gradients.
+:::
+
+Per microbatch, each cut carries one activation forward and one gradient back, {{< var c09.boundary_mb >}} MB each. A step of 8 microbatches therefore moves {{< var c09.network_step_mb >}} MB across a cut.
+
+How long does a message take? The one-at-a-time run answers that without a separate experiment. In that run exactly one GPU works at any moment, so any part of the step in which no GPU was computing went on handing tensors over. The last line of the output divides that time by the number of messages and gets at most {{< var c09.handover_ms >}} ms each. At that rate, every message that crosses a cut in a step of 8 microbatches costs about {{< var c09.network_step_ms >}} ms together, out of a step of {{< var c09.ofob_m8.step >}} ms. The time a pipeline loses, it loses to the bubble, not to the network.
+
+Compare that with a method that keeps a full copy of the model on every GPU and has the copies agree on their gradients at every step. The gradients of this model are {{< var c09.grad_mb >}} MB, {{< var c09.grad_over_message >}} times the size of one pipeline message, and such a method must move at least that much per GPU on every step, through a collective operation in which every GPU takes part. The size of a pipeline message does not depend on the size of the model at all. It depends on the batch and the width. Make the model ten times deeper and every stage holds ten times more weights, while the message at each cut stays exactly the same.
+
+Two more properties make pipelines forgiving of poor links. A stage only ever talks to its two neighbours, so there is no operation that needs every GPU to be well connected to every other. And the messages are small: a link a hundred times slower than the one measured in @sec-cluster would still carry all the messages of that 8-microbatch step across a cut in about {{< var c09.slow_link_ms >}} ms. This is why, when a model is spread over several machines, the cuts between pipeline stages are the natural place to put the slow links between machines, keeping the fast links inside a machine for methods that talk more.
+
+None of this makes the method free. Its costs are simply elsewhere:
+
+- **The bubble.** Some GPU time is always lost to filling and draining, and keeping the loss small needs many more microbatches than stages. That limits how many stages are worth having.
+- **Balance.** The line moves at the pace of its slowest stage. Stages must be cut to equal cost, not equal layer count, and a model with uneven layers makes that harder.
+- **Only depth is divided.** A stage still has to hold its layers and the full activations of every microbatch it has in hand. A single layer too big for one GPU cannot be helped by cutting between layers. This is why pipelines are commonly paired with activation recomputation, which keeps only a few activations and computes the rest again during the backward pass, trading time for memory.
+
+## Shrinking the bubble further
+
+1F1B fixed the memory of fill and drain and left the bubble exactly where it was. Several later schedules go after the bubble itself. The last script of the chapter plays two of them out as timetables, the same way the first script did. These are simulations, in which every pass takes a whole number of ticks. They were not run on the GPUs.
+
+{{< include _generated/out_c09_beyond.html >}}
+
+### Interleaved stages
+
+The bubble costs [G]{.dG} - 1 ticks at each end of a step, because that is how long a microbatch needs to travel down the line. The number of ticks cannot be reduced. The length of a tick can.
+
+Instead of one thick slice of the model, give each GPU several thin ones. With 4 GPUs and 2 slices each, the model is cut into 8 pieces, and GPU 0 holds pieces 1 and 5, GPU 1 holds pieces 2 and 6, and so on. A microbatch now goes round the four GPUs twice. Each visit runs half as many layers as before, so a tick is half as long, and the [G]{.dG} - 1 ticks of filling cost half the time. These thin slices are called **virtual stages**.
+
+::: {#fig-c09-interleaved}
+{{< include _generated/fig_c09_interleaved.html >}}
+
+Interleaved 1F1B. Each GPU sees every microbatch twice on the way forward and twice on the way back.
+:::
+
+Counting as before, with $v$ slices on each GPU every GPU now does $M$ * $v$ short forward passes and waits for the same [G]{.dG} - 1 ticks, so the idle share becomes ([G]{.dG} - 1) / ($M$ * $v$ + [G]{.dG} - 1). The script counts the idle cells of the simulated timetable and gets the formula's value each time: with 8 microbatches, {{< var c09.il_m8_v1.idle >}}% idle with one slice per GPU, {{< var c09.il_m8_v2.idle >}}% with two and {{< var c09.il_m8_v4.idle >}}% with four. As far as the bubble is concerned, $v$ slices are worth $v$ times as many microbatches.
+
+The price is in the last number of each line. Every visit to a GPU ends with a message, so the traffic grows with $v$: {{< var c09.il_m8_v1.messages >}} messages in a step become {{< var c09.il_m8_v2.messages >}} and then {{< var c09.il_m8_v4.messages >}}. The last GPU must now also send to the first, so the line becomes a ring. And a GPU has to run further ahead before its first gradient returns, which raises the number of microbatches it holds. Interleaving spends the pipeline's one great advantage, its tiny communication, to buy back idle time. On fast links that is a good trade. Between machines on a slow network it may not be.
+
+### Splitting the backward pass
+
+The second idea starts from what a backward pass really does. On each stage it computes two different things. One is the gradient with respect to the stage's *input*, which the stage before is waiting for. The other is the gradient with respect to the stage's own *weights*, which nobody is waiting for: it is needed only when the optimizer runs at the end of the step. An ordinary backward pass does both in one go, and the neighbour waits for all of it.
+
+Split it into two jobs. Job `b` computes only the gradient to pass on, and passes it on at once. Job `W` computes the weight gradients later, whenever the GPU has nothing more urgent to do. Those spare moments are precisely the idle cells of the timetable, so the `W` jobs slide into the bubble.
+
+::: {#fig-c09-zero-bubble}
+{{< include _generated/fig_c09_zero_bubble.html >}}
+
+1F1B with the backward pass split, for 6 microbatches. Each GPU holds the same number of microbatches as under plain 1F1B, and the step is shorter.
+:::
+
+The script assumes that a forward pass, a `b` and a `W` each take one tick, so an unsplit backward pass takes two, which is close to the ratio the one-GPU run measured. Plain 1F1B then needs {{< var c09.zb_whole.ticks >}} ticks for 6 microbatches, with {{< var c09.zb_whole.idle >}}% idle. Splitting the backward pass, with every GPU still holding no more than under 1F1B, needs {{< var c09.zb_same.ticks >}} ticks and leaves {{< var c09.zb_same.idle >}}% idle. If each GPU is allowed to hold all 6 microbatches, the step takes {{< var c09.zb_more.ticks >}} ticks, {{< var c09.zb_more.idle >}}% idle. No schedule could finish sooner under these assumptions: the last GPU cannot start until the first microbatch has travelled down to it, and from then on it works without a pause. Schedules of this family are called **zero-bubble** schedules.
+
+They are not free either. Activations must be kept until the `W` job has used them, which is later than before, so squeezing out the last of the bubble costs memory, as the three lines of the output show. And the training code has to drive the backward pass in two parts itself, layer by layer, instead of calling one `backward()`.
+
+### Two more ideas
+
+Two further designs are worth knowing by name. Neither is simulated or measured here.
+
+A **bidirectional pipeline** runs two pipelines through the same GPUs in opposite directions. GPU 0 holds the first stage of one and the last stage of the other, and so on along the line, and microbatches are fed in from both ends. The corners of the timetable where one direction is idle are exactly where the other direction is busy. The simplest form of this pays with a second copy of the weights on every GPU.
+
+**Weight stashing** belongs to an older, asynchronous form of 1F1B that never drains the pipeline at all. Each stage updates its weights as soon as a backward pass finishes, without waiting for the end of a step, so in steady state there is no bubble. But then a microbatch meets newer weights on its way back than it saw on its way forward. To keep each backward pass consistent with its own forward pass, every stage must stash a copy of the weights for each microbatch it has in flight, and even so the gradients are computed for weights that are already several updates old, by a different amount on each stage. Training large language models is sensitive enough to that staleness, and the extra copies of the weights expensive enough, that the method has given way to the schedules of this chapter, which pay a bubble and compute exactly the gradient one GPU would.
+
+## Check yourself
+
+Decide on an answer before opening each one.
+
+::: {.callout-note collapse="true" title="A model is split over 8 GPUs and a step has 8 microbatches. What share of the time are the GPUs idle, and what is the best possible speed-up?"}
+The idle share is (8 - 1) / (8 + 8 - 1) = 7 / 15, about 47%. The speed-up is at most 8 * 8 / 15, about 4.3. Eight GPUs do the work of little more than four. Getting close to 8 needs many more microbatches than stages.
+:::
+
+::: {.callout-note collapse="true" title="Why does 1F1B need less memory than fill and drain if both do the same passes in the same total time?"}
+Memory depends on how many microbatches have finished their forward pass but not yet their backward pass. Fill and drain runs every forward pass first, so that number reaches the full count of microbatches on every GPU. 1F1B starts backward passes as early as possible and admits a new forward pass only after a backward pass has freed one, so a stage never holds more than the number of stages from itself to the end of the line.
+:::
+
+::: {.callout-note collapse="true" title="What exactly travels between two neighbouring stages, and how does its size change if the model is made twice as deep?"}
+One activation forward and one gradient back for each microbatch, each of B * S * D numbers. Neither depends on the number of layers, so doubling the depth leaves the messages unchanged. Each stage holds twice the weights, but the traffic at a cut is the same.
+:::
+
+::: {.callout-note collapse="true" title="Find the flaw: splitting a model over 4 GPUs makes each training step about 4 times faster."}
+Splitting divides the memory, not the time. With one batch on the line, one GPU works while three wait, and the step is no faster than on one GPU. Speed comes from keeping several microbatches in flight, and even then the bubble keeps the speed-up below 4: with 4 GPUs and 8 microbatches the limit is 4 * 8 / 11, about 2.9.
+:::
+
+## What to remember
+
+- Pipeline parallelism cuts a model by depth. Each GPU holds the weights, gradients and optimizer state of its own layers, about 1 / G of the total, and one activation forward and one gradient back are all that cross each cut.
+- A split alone gives no speed. Microbatches keep every stage busy, apart from the bubble: an idle share of (G - 1) / (M + G - 1) with G stages and M microbatches.
+- Fill and drain (GPipe) holds the activations of all M microbatches at once. 1F1B runs backward passes as early as possible and holds at most about G, with the same bubble.
+- Interleaving thin slices of the model shortens the bubble and multiplies the messages. Splitting the backward pass moves weight-gradient work into the idle time. Both were simulated here, not measured.
+- Two neighbours that each hold a message for the other must exchange them in one call, or the pipeline deadlocks without any error.
+- The messages are small and go only between neighbours, so a pipeline tolerates slow links. What it pays instead is idle time, and the need to keep its stages balanced.
