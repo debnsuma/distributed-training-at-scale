@@ -26,6 +26,7 @@ book:
     - 08-context-parallelism.qmd
     - 09-pipeline-parallelism.qmd
     - 10-expert-parallelism.qmd
+    - 11-trading-time-for-memory.qmd
     - 12-combining-parallelism.qmd
 
 format:

@@ -1,0 +1,301 @@
+# Trading time for memory {#sec-recompute}
+
+::: lede
+Before a second GPU is added, one GPU can be made to go further. Two methods buy memory back by spending time. One throws the activations away and computes them again when the backward pass needs them. The other feeds the model a large batch a few sequences at a time and adds up the gradients. This chapter builds both, measures what each saves, and measures what each costs.
+:::
+
+## A batch that does not fit
+
+@sec-memory took a training step apart into four terms. Three of them, the weights, the gradients and the optimizer state, cost 16 bytes for every parameter and no setting changes that. The fourth, the activations, depends on the batch. For the {{< var model.billions >}} billion parameter model of that chapter, a batch of {{< var c11.batch >}} sequences of {{< var c11.tokens >}} tokens added about {{< var c11.plain_act >}} GB of activations on top of a floor of {{< var c11.floor >}} GB.
+
+Activations grow in proportion to the number of tokens. Make the sequences {{< var c11.length.times_base >}} times longer and the activations are {{< var c11.length.times_base >}} times larger, and the same model on the same 80 GB GPU stops with *CUDA out of memory*. That is not a guess: the fourth script of this chapter runs exactly that step and watches it fail.
+
+The obvious ways out are both unwelcome. Shortening the sequences changes what the model is being taught. Shrinking the batch means each update learns from fewer examples, so the gradients are noisier and training needs more steps.
+
+There is a third way, and it needs no extra hardware. Memory can be bought with time. This chapter covers the two standard trades.
+
+- **Activation recomputation** keeps a small part of the activations and rebuilds the rest during the backward pass. It pays in extra arithmetic on every step.
+- **Gradient accumulation** shows the model a large batch as several small ones, one after another, and updates the weights once at the end. It pays in the number of passes behind each update.
+
+Neither touches the 16 bytes per parameter. They work on the one term that the batch decides, and it is worth knowing exactly how far they go before any GPU is added.
+
+## Activations are scratch work
+
+Think of working out a long sum on paper, one line at a time. To check it backwards you need the earlier lines. You could keep every line. Or you could keep only every fourth line and, when you need one of the lines in between, work it out again from the kept line above it. The second way uses less paper and more pencil.
+
+Activations are the lines of that sum. A layer's output is completely decided by its input and its weights. If the input is still there and the weights are still there, the output can be produced again at any moment. That makes activations different from everything else a training step holds. A weight cannot be rebuilt from anything: it is what training has learned. An activation is scratch work.
+
+A plain training step keeps all the scratch work. The forward pass stores what every layer computed, and the backward pass walks from the last layer to the first, using each layer's stored tensors and then releasing them. **Activation recomputation** stores less. The layers are cut into runs called **segments**. The forward pass keeps only the input of each segment, a tensor called a **checkpoint**, and lets everything else go. When the backward pass arrives at a segment, it runs that segment forward a second time from its checkpoint, this time keeping the scratch work, uses it, and drops it before moving to the segment below. The same method is often called gradient checkpointing. It has nothing to do with the checkpoints of a model that are saved to disk.
+
+A model small enough to follow by hand shows the whole mechanism. Take {{< var c11.tiny.layers >}} layers, each working on four numbers. The first script computes the gradients the plain way, then again with segments of 1, 2, 4, 8 and 16 layers. The part that matters is fifteen lines:
+
+{{< include _generated/code_c11_tiny.html >}}
+
+The forward half runs under `torch.no_grad()`, which tells PyTorch not to record anything, so nothing is kept except the list of checkpoints. The backward half takes the checkpoints off that list in reverse order. For each one it reruns the segment with recording on, and calls `backward` with the gradient handed down from the segment above. That call fills in the gradients of the segment's own weights and also produces the gradient of the segment's input, which is exactly what the next segment down needs.
+
+{{< include _generated/out_c11_tiny.html >}}
+
+Two things are in this output. The first is the last column: every segment size gives the same gradients as the plain backward pass, and here "same" means equal in every bit. Recomputation is not an approximation. It does the same arithmetic in a different order of events.
+
+The second is the column "held at worst". With segments of $k$ layers there are $\dL / k$ checkpoints to keep, and at most $k$ layer outputs rebuilt at any moment:
+
+$$\text{tensors held} = \dL / k + k$$
+
+Small segments mean many checkpoints. Large segments mean a lot to rebuild at once. The total is smallest when the two parts are equal, at $k = \sqrt{\dL}$, where it comes to $2 * \sqrt{\dL}$. For {{< var c11.tiny.layers >}} layers that is segments of 4 and {{< var c11.tiny.h4 >}} tensors held where the plain way holds 16. This is the well-known square-root rule: memory that grew in proportion to the depth now grows with its square root. Checkpointing inside each segment again, and again inside those, pushes it lower still at the price of several extra forward passes, which is rarely worth it for training language models.
+
+Keep the square-root rule in mind. On a real transformer the measurement is about to disagree with it.
+
+## Recomputation on a real model
+
+In the toy, a checkpoint and a layer's scratch work were the same size: four numbers each. In a transformer they are nowhere near the same size, and that changes the trade completely.
+
+A checkpoint is the input of a block: one vector of [D]{.dD} numbers for each token, a tensor of shape ([B]{.dB}, [S]{.dS}, [D]{.dD}). For the batch used here that is {{< var c11.checkpoint_mb >}} MB. The scratch work of a block is much more. The block normalises its input, projects it into queries, keys and values, mixes them, and then runs a feed-forward part that is wider than the model itself, {{< var model.mlp >}} numbers per token against {{< var model.width >}}, and keeps several tensors of that width. Measured on the GPU, one block's working tensors come to about {{< var c11.block_gb >}} GB, roughly {{< var c11.ratio >}} times one checkpoint.
+
+::: {#fig-c11-kept}
+{{< include _generated/fig_c11_kept.html >}}
+
+What is in memory when the forward pass ends, drawn to scale from the measurement. The plain step keeps the working tensors of all [L]{.dL} blocks. Recomputation keeps one small checkpoint per block, and rebuilds one block's working tensors at a time during the backward pass.
+:::
+
+@fig-c11-kept is the argument of this chapter in one picture. The left side is what chapter 2 measured. The right side replaces every long bar with a short one and brings back a single long bar, briefly, for whichever block the backward pass is working on.
+
+The code is the toy's code with a real model in it. The file `recompute.py` holds it, in two functions: a forward pass that keeps checkpoints, and a backward pass that rebuilds.
+
+::: {#fig-c11-step .column-page-right}
+{{< include _generated/panel_c11_step.html >}}
+
+One training step with recomputation, beside the code that runs it. Blocks 4 and 5 repeat once for every segment, from the last to the first.
+:::
+
+Three details are worth a second look. The output layer, which turns the last block's output into a prediction and a loss, is not recomputed: it runs once, recorded in the ordinary way, and its backward pass supplies the first gradient. The checkpoints are taken with `pop()`, so each one leaves memory as soon as its segment has been dealt with. And the very last line sends the remaining gradient into the embedding table, which is the first layer of the model and has weights of its own.
+
+The animation follows a model of four blocks through one such step.
+
+::: {#fig-c11-backward}
+{{< include _generated/anim_c11_backward.html >}}
+
+The backward pass with recomputation. At any moment at most one block's working tensors exist, while the gradients of the weights pile up block by block.
+:::
+
+Now the real run. The second script performs one training step three ways on the {{< var model.billions >}} billion parameter model: the plain way, with `recompute.py`, and with the function PyTorch ships for the same purpose. It checks that the three produce the same gradients, then measures each.
+
+{{< include _generated/out_c11_step.html >}}
+
+::: {#fig-c11-peak}
+{{< include _generated/fig_c11_peak.html >}}
+
+The highest memory reached during one step, measured on the {{< var a100.name >}}, for a batch of {{< var c11.batch >}} sequences of {{< var c11.tokens >}} tokens.
+:::
+
+Read the output from the top.
+
+**The gradients agree.** The largest difference between a gradient from the recomputed step and the same gradient from the plain step is {{< var c11.diff_hand >}}, where the largest gradient is {{< var c11.largest >}}. That is a disagreement in the seventh digit, the last one a 32-bit number has. The toy matched in every bit, and the large model does not quite, because the result of adding many 32-bit numbers depends slightly on the order in which they are added, and the two versions do not add everything in the same order. No training run can tell the two apart.
+
+**The forward pass keeps almost nothing.** After the forward pass the plain step holds {{< var c11.plain_after >}} GB. The recomputed step holds {{< var c11.hand_after >}} GB, which is the floor of {{< var c11.floor >}} GB plus {{< var c11.hand_act >}} GB of checkpoints. The activations kept by the forward pass have shrunk from {{< var c11.plain_act >}} GB to well under one.
+
+**The peak falls by {{< var c11.saved >}} GB.** The plain step peaks at {{< var c11.plain_peak >}} GB and the recomputed step at {{< var c11.hand_peak >}} GB, about {{< var c11.saved_pct >}} percent less. Notice that the peak did not fall all the way to the level after the forward pass. The recomputed step ends {{< var c11.above_floor >}} GB above its floor, and nearly all of that is the gradients: one 4-byte number for every weight, which appear block by block as the backward pass proceeds and must all exist before the optimizer can use them. In chapter 2 the highest point of a step was the start of the backward pass. With recomputation it is the end of it, when every gradient is present and the working tensors of the block being finished are still alive. What is left above the 16 bytes per parameter is about one block.
+
+The library function does the same job with one line for each block:
+
+{{< include _generated/code_c11_library.html >}}
+
+`checkpoint(block, x)` runs the block without recording, remembers `x`, and arranges for the block to run again when the backward pass reaches it. Its peak, {{< var c11.lib_peak >}} GB, is within a rounding of the hand-written version, as it should be: it is the same idea. In practice the library is what to use. The hand-written version is in this chapter because it shows that there is nothing hidden inside.
+
+### What it costs
+
+Nothing here is free, and the price is on the last column of the output.
+
+::: {#fig-c11-time}
+{{< include _generated/fig_c11_time.html >}}
+
+Time of forward plus backward, to scale, on the {{< var a100.name >}}. The extra time of recomputation is almost exactly one forward pass.
+:::
+
+A plain step takes {{< var c11.plain_ms >}} ms. A step with recomputation takes {{< var c11.hand_ms >}} ms, which is {{< var c11.extra_ms >}} ms more. The script also timed one forward pass on its own, with nothing kept: {{< var c11.forward_ms >}} ms. The two numbers are nearly the same, and that is the whole cost model. Every block runs forward twice, once without recording and once with, so the step does one extra forward pass and nothing else.
+
+How large that is as a share of the step follows from one more fact the output gives away. If the forward pass takes {{< var c11.forward_ms >}} ms of a {{< var c11.plain_ms >}} ms step, the backward pass takes the rest, about {{< var c11.backward_over_forward >}} times as long as the forward. That is no accident. For each matrix multiplication of the forward pass, the backward pass does two of the same size: one to get the gradient of the weights and one to get the gradient of the input. So a step is about three forward passes' worth of work, recomputation adds a fourth, and the extra is about a third. The measurement says {{< var c11.extra_pct >}} percent.
+
+The same script on the {{< var spark.name >}}, a very different GPU, tells the same story with different numbers:
+
+{{< include _generated/out_c11_step_spark.html >}}
+
+There the peak falls from {{< var c11.spark.plain_peak >}} GB to {{< var c11.spark.hand_peak >}} GB, and the step is {{< var c11.spark.extra_pct >}} percent slower. Memory is decided by shapes, so it barely moves between machines. The cost in time is one forward pass on both.
+
+## How large should a segment be?
+
+The square-root rule says the best segment for a model of {{< var c11.layers >}} blocks is about 5 blocks. The third script tries segments of 1, 2, 4, 11 and 22 blocks.
+
+{{< include _generated/out_c11_segments.html >}}
+
+::: {#fig-c11-segments}
+{{< include _generated/fig_c11_segments.html >}}
+
+Peak memory for each segment size. The square-root rule would put the lowest bar near 5. The lowest bar is at 1.
+:::
+
+The smallest segment wins, and every step up in size costs memory: about {{< var c11.seg.per_block >}} GB for each extra block in a segment. The rule has not broken. Its assumption has. It was derived for a chain in which a checkpoint is as large as a layer's scratch work. Write $c$ for the size of a checkpoint and $a$ for the working tensors of one block, and the count becomes
+
+$$\text{memory held} = (\dL / k) * c + k * a$$
+
+which is smallest at $k = \sqrt{\dL * c / a}$. In the toy, $c = a$ and the answer is $\sqrt{\dL}$. In this transformer $a$ is about {{< var c11.ratio >}} times $c$, so the answer is the square root of a number close to one. Checkpoints are so cheap next to a block that there is no reason to save on them: keep one per block.
+
+The time column is the other half of the lesson. It is the same for every segment size, to within {{< var c11.seg.spread_ms >}} ms. However the blocks are grouped, each of them runs forward exactly twice. That also shows what the last line is: one segment of all {{< var c11.layers >}} blocks keeps a single checkpoint, rebuilds everything at once, and is back near the memory of the plain step while still paying for the second forward pass. It is the plain step with a wasted pass in front.
+
+## Deeper models and longer sequences
+
+One batch on one model is a single point. The fourth script moves along the two axes that make activations grow: the number of layers, and the length of the sequences.
+
+{{< include _generated/out_c11_sweep.html >}}
+
+::: {#fig-c11-depth}
+{{< include _generated/fig_c11_depth.html >}}
+
+Peak memory against depth, at 1,024 tokens. Both lines rise, because a deeper model has more parameters. The plain line rises faster.
+:::
+
+Start with depth. Each added layer costs the plain step {{< var c11.depth.plain_per_layer >}} GB and the recomputed step {{< var c11.depth.recompute_per_layer >}} GB. The second number has a familiar look. One layer of this model has about 51 million parameters, and 16 bytes for each of them is {{< var c11.depth.state_per_layer >}} GB. So with recomputation a new layer costs what its parameters cost and almost nothing more, the "almost" being one more checkpoint. The activations no longer grow with the depth of the model. That is the practical meaning of the square-root rule's promise, and here the result is better than the rule promised.
+
+::: {#fig-c11-length}
+{{< include _generated/fig_c11_length.html >}}
+
+Peak memory against sequence length for the full {{< var c11.layers >}} layers. The plain step leaves the chart at {{< var c11.length.last_tokens >}} tokens: it does not fit on the GPU.
+:::
+
+Now length, where the parameters stay fixed and only the activations grow. The plain step grows its activations in step with the sequence, reaches {{< var c11.length.t2048.plain >}} GB at 2,048 tokens, and at {{< var c11.length.last_tokens >}} tokens does not run at all on a GPU with {{< var c11.length.card >}} GB. The recomputed step grows by only {{< var c11.length.recompute_growth >}} GB while the sequences grow {{< var c11.length.times_longer >}} times longer, and trains the batch of {{< var c11.length.last_tokens >}} tokens in {{< var c11.length.last.recompute >}} GB. The step that could not be run now runs with most of the GPU to spare, at {{< var c11.length.last.recompute_s >}} seconds a step. The script holds itself to 80 GB on any machine that has more, so the same step fails in the same way on the {{< var spark.name >}}, whose GPU shares {{< var spark.memory_gb >}} GB with the rest of the machine.
+
+The price stays where it was. At every size where both versions fit, the recomputed step is about a third slower. Recomputation is a fixed tax on time in exchange for a saving in memory that grows with the batch, which is why it is worth more the longer the sequences are.
+
+## Recomputing only part of a block
+
+So far a block has been recomputed whole or not at all. But a block has two halves that do different work: the attention half, where tokens exchange information, and the feed-forward half. Each can be recomputed on its own, and they do not offer the same bargain. Recomputing only the part that is expensive to keep and cheap to rebuild is called **selective recomputation**.
+
+The fifth script wraps either half, or both, in the library function:
+
+{{< include _generated/code_c11_selective.html >}}
+
+It runs all four choices on two versions of the model that compute the same thing. In one, attention is a single fused routine. In the other, attention is written out in separate steps, and one of them produces a table of scores with a row and a column for every token: a tensor of shape ([B]{.dB}, [H]{.dH}, [S]{.dS}, [S]{.dS}) that has to be kept for the backward pass.
+
+{{< include _generated/out_c11_selective.html >}}
+
+| Recompute | Fused: GB saved | Fused: ms added | Stored table: GB saved | Stored table: ms added |
+|---|---:|---:|---:|---:|
+| attention half | {{< var c11.fused.attention.saved >}} | {{< var c11.fused.attention.extra >}} | {{< var c11.stored.attention.saved >}} | {{< var c11.stored.attention.extra >}} |
+| feed-forward half | {{< var c11.fused.feed_forward.saved >}} | {{< var c11.fused.feed_forward.extra >}} | {{< var c11.stored.feed_forward.saved >}} | {{< var c11.stored.feed_forward.extra >}} |
+| both halves | {{< var c11.fused.both.saved >}} | {{< var c11.fused.both.extra >}} | {{< var c11.stored.both.saved >}} | {{< var c11.stored.both.extra >}} |
+
+Take the right-hand pair of columns first, because that is the case selective recomputation was invented for. One table of scores for this batch is {{< var c11.stored.one_table_mb >}} MB, and across {{< var c11.layers >}} layers the stored tables add {{< var c11.stored.table >}} GB to the plain step. Recomputing the attention half makes all of that disappear, together with the rest of the attention activations, for a modest amount of extra time. And the table has a property nothing else in the model has: it grows with the *square* of the sequence length. Double the sequence and every other activation doubles, while the table becomes four times larger. With long sequences it dominates, which is why "recompute attention, keep the rest" became the standard selective choice.
+
+The left-hand pair is the modern case. A fused attention routine never stores the table at all. It works through it in small pieces and keeps only the result. With the table gone, the attention half holds less than the feed-forward half, and recomputing it saves {{< var c11.fused.attention.saved >}} GB where recomputing the feed-forward half saves {{< var c11.fused.feed_forward.saved >}} GB. On this model, with fused attention, the feed-forward half is the better half to recompute, and recomputing both is better still if the time can be afforded.
+
+The general point is to treat the textbook advice as a starting guess. Which part of a block is cheap to rebuild and expensive to keep depends on how that block is implemented, and ten minutes with a script like this one settles it.
+
+## Gradient accumulation
+
+Recomputation shrinks what a batch holds. The second trade leaves the batch as it is and changes how it is fed to the model.
+
+It rests on one fact. The loss of a batch is the mean of the losses of its examples, and the gradient of a mean is the mean of the gradients. Take eight examples with losses $l_1$ to $l_8$:
+
+$$\frac{l_1 + l_2 + \dots + l_8}{8} = \frac{1}{4} * \frac{l_1 + l_2}{2} + \frac{1}{4} * \frac{l_3 + l_4}{2} + \frac{1}{4} * \frac{l_5 + l_6}{2} + \frac{1}{4} * \frac{l_7 + l_8}{2}$$
+
+The left side is the loss of the batch of eight. The right side is the same number, written as four batches of two, each divided by four. Gradients add the same way, as long as the weights do not change in between. So the gradient of a batch of eight can be collected two sequences at a time: run two, compute their gradient, leave it there; run the next two and *add* their gradient to it; and so on. After the fourth pair the sum is the gradient the batch of eight would have given, and the optimizer takes one step. The small batches are called **micro-batches**, and the method is **gradient accumulation**.
+
+::: {#fig-c11-accumulate}
+{{< include _generated/anim_c11_accumulate.html >}}
+
+A batch of 8 as four micro-batches of 2. Only one micro-batch of activations is ever in memory. The gradients stay and add up.
+:::
+
+PyTorch makes this almost too easy, because `backward()` has always added to the gradients already present. That is the reason an ordinary training loop has to clear them after every step. Accumulation is that loop with the clearing, and the optimizer step, moved outside:
+
+{{< include _generated/code_c11_accumulated.html >}}
+
+The one line that needs care is the division. Each micro-batch's loss is already a mean over its own sequences, so it is divided by the number of micro-batches to make the total a mean over the whole batch. Leave the division out and the gradient is four times too large.
+
+The sixth script computes the gradient of a batch of {{< var c11.acc.batch >}} sequences in one piece, then again with micro-batches of 4, 2 and 1, and compares.
+
+{{< include _generated/out_c11_accumulate.html >}}
+
+::: {#fig-c11-micro}
+{{< include _generated/fig_c11_micro.html >}}
+
+Peak memory for the same batch of {{< var c11.acc.batch >}} sequences, fed in micro-batches of different sizes.
+:::
+
+The last column settles correctness. The accumulated gradient differs from the whole-batch gradient by at most {{< var c11.acc.worst_diff >}} percent of the largest gradient, which is 32-bit rounding again. The optimizer receives the same gradient either way.
+
+The memory column is the saving: {{< var c11.acc.m8.peak >}} GB for the batch in one piece, {{< var c11.acc.m1.peak >}} GB one sequence at a time, {{< var c11.acc.saved >}} GB less. The time column is the price, and it is modest. Feeding the batch one sequence at a time is {{< var c11.acc.slower_pct >}} percent slower than feeding it whole, because this GPU is used a little less efficiently by small pieces.
+
+There is one number here that does not match what chapter 2 would predict, and it is worth finding. Two micro-batches of 4 peak at {{< var c11.acc.m4.peak >}} GB. But a plain step on a batch of 4 was measured earlier in this chapter at {{< var c11.plain_peak >}} GB. The same four sequences are in memory in both cases, and the accumulated step needs {{< var c11.acc.over_plain4 >}} GB more. The difference is the gradients. In a plain step the gradients do not exist during the forward pass; they appear during the backward pass, while the activations are being released. In an accumulated step, the gradients of the earlier micro-batches sit in memory for the whole forward pass of the next one. All four terms are present at full size at the same moment: weights, optimizer state, a complete set of gradients, and a micro-batch of activations. Accumulation costs 4 bytes per parameter at the peak that a plain step of the same size does not pay.
+
+It is also worth being exact about what accumulation does *not* do. It does not make training faster. A batch of 8 in four pieces takes about as long as a batch of 8 in one, because the same tokens go through the same layers. What it does is make the batch of 8 possible on a GPU that can hold only 2 at a time, and so separate two things that seemed tied together: the batch the optimizer sees, and the batch the memory has to hold.
+
+## When the sum is not the same
+
+"The gradient of a mean is the mean of the gradients" needs every example to be treated independently of the others and every micro-batch to be weighted fairly. The seventh script uses a very small model on the CPU to break each condition in turn.
+
+{{< include _generated/out_c11_differs.html >}}
+
+**Uneven micro-batches.** If the batch does not divide evenly, the last micro-batch is short. Weighted by its share of the batch, the sum is still exact. Counted as an equal third, as a careless loop would do, the short micro-batch has too much say, and the gradient is {{< var c11.differs.unweighted >}} percent off in this example.
+
+**Batch normalisation.** A batch-norm layer subtracts the mean of the batch it is given. Give it two examples at a time and it uses the mean of those two, not of all eight, so each micro-batch computes a different function from the one the whole batch computes. The gradients are {{< var c11.differs.batch_norm >}} percent apart: not a rounding difference but a different answer. This is the main reason accumulation needs thought in vision models. Language models are safe, because their normalisation layers look at one token at a time and never across the batch, which is what the first result in the output shows.
+
+**Clipping.** Training loops usually limit the length of the gradient to stop a rare bad batch from throwing the weights far away. That limit belongs after the sum, once, just before the optimizer step: done there, the result is identical. Clipping every micro-batch's gradient before adding it gives something else, {{< var c11.differs.clip_each >}} percent away here.
+
+Two more things belong with these. Dropout draws a fresh random mask for each micro-batch, so an accumulated gradient is not bit-for-bit the gradient of the one large batch, but it is an equally good estimate, and nothing needs fixing. And anything that counts steps, a learning-rate schedule above all, should count optimizer steps and not micro-batches.
+
+## Small gradients and 16-bit numbers
+
+Dividing each loss by the number of micro-batches makes every gradient smaller. In 32-bit arithmetic that is harmless. In mixed precision, where the model's arithmetic runs in 16 bits, whether it is harmless depends on which 16-bit format is used.
+
+There are two. **fp16** spends its bits on precision and has a narrow range: it cannot hold a number much smaller than 0.00000006. **bf16** has less precision and the same range as a 32-bit number. A gradient that falls below the range of its format is stored as exactly zero, and a zero teaches the weight nothing.
+
+The last script isolates the place where this bites hardest, the output layer. The loss is a mean over {{< var c11.scaling.tokens >}} tokens, each choosing among {{< var c11.scaling.vocab >}} possible next tokens, so the gradient arriving at any one of those 131 million scores is minute.
+
+{{< include _generated/code_c11_scaled.html >}}
+
+{{< include _generated/out_c11_scaling.html >}}
+
+In fp16, {{< var c11.scaling.fp16_lost >}} percent of the gradients arriving at the scores are turned into zeros. The few that survive belong to the correct next tokens, which carry most of the size of the gradient, so the weight's gradient is wrong by only {{< var c11.scaling.fp16_error >}} percent when measured by length. But the damage is systematic: {{< var c11.scaling.fp16_untrained >}} percent of the tokens in the vocabulary receive no gradient at all from this batch, where they should each have received a small push.
+
+The repair is **loss scaling**. Multiply the loss by a large constant, here 65,536, before the backward pass. Every gradient is then 65,536 times larger on its way through the 16-bit tensors and survives. When the gradients arrive at the weights, which are 32-bit, divide them by the same constant. The second set of results shows the effect: no token left without a gradient. PyTorch's gradient scaler automates this and adjusts the constant as training goes. With accumulation, it unscales and steps once per optimizer step, not once per micro-batch.
+
+bf16 needs none of it. Its range is that of a 32-bit number, so the small gradients survive on their own, at the cost of a slightly coarser result. That is why bf16 is the usual choice wherever the hardware supports it, and why this book uses it.
+
+## Where these two sit among the other methods
+
+Both trades in this chapter happen on a single GPU, and both stay in use when there are hundreds.
+
+Recomputation is the natural partner of the methods that split the model's state across GPUs. Sharding the weights, gradients and optimizer state, as ZeRO and FSDP do, divides the 16 bytes per parameter by the number of GPUs and leaves the activations exactly as they were. Recomputation shrinks the activations and leaves the 16 bytes alone. Each removes what the other cannot, and large runs commonly switch on both.
+
+Micro-batches reappear in pipeline parallelism, where the layers of a model are spread over several GPUs in a row. There the batch is cut into micro-batches for a different reason, so that every GPU in the row has something to work on at once, but the bookkeeping is the same: gradients are accumulated over the micro-batches and the optimizer steps once. Data parallelism is accumulation across space instead of time: several GPUs each process a micro-batch in the same moment and their gradients are added. All three multiply together. The batch the optimizer sees is the micro-batch on one GPU, times the number of GPUs sharing the data, times the number of accumulation steps.
+
+That gives an order in which to reach for things when a step does not fit. First shrink the micro-batch and accumulate, because it costs almost no time. Then recompute, which costs about a third more arithmetic per step and removes most of what is left of the activations. When the 16 bytes per parameter themselves do not fit, nothing on one GPU helps, and the model's state has to be spread over several.
+
+## Check yourself
+
+Decide on an answer before opening each one.
+
+::: {.callout-note collapse="true" title="Why can activations be thrown away and rebuilt, when weights and optimizer state cannot?"}
+An activation is the result of a computation whose inputs, the checkpoint and the weights, are still in memory, so running the computation again gives it back. Weights and optimizer state are what training has learned. There is nothing to rebuild them from.
+:::
+
+::: {.callout-note collapse="true" title="A step takes 1.8 seconds, of which the forward pass is 0.6. About how long does it take with every block recomputed?"}
+About 2.4 seconds. Recomputation runs every block forward one extra time, so it adds one forward pass, 0.6 seconds, to the step. That is a third more, because the backward pass costs about two forward passes.
+:::
+
+::: {.callout-note collapse="true" title="A job wants a batch of 64, and 16 sequences fit in memory. What has to change in the training loop?"}
+Run four micro-batches of 16. Divide each micro-batch's loss by 4, call backward after each, and step the optimizer and clear the gradients only after the fourth. Clip the gradient once, just before that step. The peak is a little higher than a plain step of 16, because a full set of gradients is held during the later forward passes.
+:::
+
+::: {.callout-note collapse="true" title="Find the flaw: recomputation with one checkpoint per block uses more memory than the square-root rule's larger segments, because it keeps more checkpoints."}
+It keeps more checkpoints, but a checkpoint is one tensor of shape (B, S, D) while a block's working tensors are about twenty times that. The square-root rule assumes the two are the same size. Measured on this model, segments of one block give the lowest peak, and the step time is the same for every segment size.
+:::
+
+## What to remember
+
+- Activations are the one part of training memory that can be rebuilt. Recomputation keeps a checkpoint per block and reruns each block during the backward pass. The gradients are the same.
+- It removes almost all activation memory, so the peak falls to the 16 bytes per parameter plus about one block. It costs one extra forward pass, about a third more time per step, whatever the segment size.
+- In a transformer a checkpoint is far smaller than a block's working tensors, so one block per segment is best. Which half of a block is worth recomputing on its own depends on whether attention stores its table of scores.
+- Gradient accumulation feeds a large batch as micro-batches and steps once. With the loss divided by the number of micro-batches it gives the same gradient, for a little more time, and holds one micro-batch of activations plus a full set of gradients.
+- The sum stops being exact with batch normalisation, with unweighted uneven micro-batches, and with clipping applied to each micro-batch. Clip once, after the sum.
+- fp16 turns very small gradients into zeros and needs loss scaling. bf16 has the range of a 32-bit number and does not.
