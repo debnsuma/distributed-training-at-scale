@@ -6,7 +6,7 @@ Every run in this book so far started with one command on one server. A model th
 
 ## What this chapter can and cannot measure
 
-This book was written with one multi-GPU server, the {{< var a100.name >}} of @sec-cluster, and one small machine beside it. There is no second server to connect it to, so **nothing in this chapter was measured across real nodes**. It is better to say that in the first paragraph than to let a table further down suggest otherwise.
+Every measurement in this book comes from one multi-GPU server, the {{< var a100.name >}} of @sec-cluster, and one small machine beside it. There is no second server to connect it to, so **nothing in this chapter was measured across real nodes**. It is better to say that in the first paragraph than to let a table further down suggest otherwise.
 
 That leaves three kinds of statement in this chapter, and each one is labelled where it appears.
 
@@ -85,7 +85,7 @@ For rank {{< var c16.r5.rank >}} that is {{< var c16.r5.node >}} * {{< var c16.p
 
 **The GPU is chosen by local rank.** A script that says `cuda:rank` works on one node and fails on the second, where rank {{< var c16.r5.rank >}} would ask for `cuda:{{< var c16.r5.rank >}}` on a machine that has only {{< var c16.per_node >}} GPUs. The error message, *invalid device ordinal*, says nothing about ranks. Every script in this chapter uses the local rank.
 
-**Ranks follow the node numbers, and node numbers are whatever the launchers were told.** Rank 0 is on the node that was started with `--node_rank=0`. If a method cares which ranks are neighbours, and several do, then the order of the nodes is part of the design of the job and not an accident of who was typed first.
+**Ranks follow the node numbers, and node numbers are whatever the launchers were told.** Rank 0 is on the node that was started with `--node_rank=0`. If a method cares which ranks are neighbours, as the layouts of @sec-hybrid do, then the order of the nodes is part of the design of the job and not an accident of who was typed first.
 
 ## Rendezvous: how the processes find each other
 
@@ -127,7 +127,7 @@ The training script printed {{< var c16.gone.script_lines >}} lines. It was neve
 
 The wait was short only because the script asked for that. Left alone, the launcher waits {{< var c16.gone.default >}} seconds, which is {{< var c16.gone.default_minutes >}} minutes. A job that sits silent for a quarter of an hour after starting, with every GPU idle, is very often this: a node that did not start, or one that was given a different address or port.
 
-That failure was reproduced on this server, and it is the first row of the table below. The last row was met by accident while this chapter was written. The rows between were not reproduced: they need a second machine or a deliberately broken one. All are met in practice, each with a symptom that gives it away.
+That failure was reproduced on this server, and it is the first row of the table below. The last row was met by accident during the runs for this chapter. The rows between were not reproduced: they need a second machine or a deliberately broken one. All are met in practice, each with a symptom that gives it away.
 
 | What you see | Usual cause |
 |---|---|
@@ -198,7 +198,7 @@ The run also met the choice of interface for real. This server does contain fast
 
 ## What the network does to each method
 
-Every method in this book pays for what it saves with communication, and each pays a different amount in a different pattern. The chapter on collectives gave the rule for a ring: in an all-reduce each GPU sends 2 * (G - 1) / G of the tensor to its neighbour, and half of that in an all-gather or a reduce-scatter.
+Every method in this book pays for what it saves with communication, and each pays a different amount in a different pattern. @sec-collectives gave the rule for a ring: in an all-reduce each GPU sends 2 * (G - 1) / G of the tensor to its neighbour, and half of that in an all-gather or a reduce-scatter.
 
 Put {{< var c16.gpus >}} GPUs in a ring across two servers and two of the eight hops cross the network.
 
@@ -231,17 +231,17 @@ Time to move the traffic of one training step, computed. The dark bar uses the m
 
 Every time in this table is computed, and none was measured. Read it one method at a time.
 
-**Data parallelism** sends the whole gradient once a step, {{< var c16.method.dp.gb >}} GB from each GPU. Inside the server that is {{< var c16.method.dp.inside >}} ms. Over a {{< var c16.shown >}} network it is {{< var c16.method.dp.n100 >}} ms. Whether that is acceptable depends, as in @sec-cluster, on how long the step itself takes. What makes data parallelism the usual choice between servers is that this traffic is one large message whose size does not depend on the batch, and that it can be sent while the backward pass is still running.
+**Data parallelism** sends the whole gradient once a step, {{< var c16.method.dp.gb >}} GB from each GPU. Inside the server that is {{< var c16.method.dp.inside >}} ms. Over a {{< var c16.shown >}} network it is {{< var c16.method.dp.n100 >}} ms. Whether that is acceptable depends, as in @sec-cluster, on how long the step itself takes. What makes data parallelism the usual choice between servers is that this traffic is one large message whose size does not depend on the batch, and that it can be sent while the backward pass is still running, as @sec-data showed.
 
-**ZeRO stage 3** gathers the weights twice and reduce-scatters the gradients once, which comes to half as much traffic again as data parallelism, {{< var c16.method.zero.gb >}} GB. Worse, the gathers stand in front of the computing: a layer cannot run until its weights have arrived. Across a slow network the model waits for its own weights. This is why sharding is so often arranged in two levels, with the weights shared out among the GPUs of one server and whole copies kept on different servers, so that only an all-reduce of gradients crosses the network.
+**ZeRO stage 3** (@sec-zero) gathers the weights twice and reduce-scatters the gradients once, which comes to half as much traffic again as data parallelism, {{< var c16.method.zero.gb >}} GB. Worse, the gathers stand in front of the computing: a layer cannot run until its weights have arrived. Across a slow network the model waits for its own weights. This is why sharding is so often arranged in two levels, the hybrid sharding of @sec-zero-hybrid, with the weights shared out among the GPUs of one server and whole copies kept on different servers, so that only an all-reduce of gradients crosses the network.
 
-**Tensor parallelism** sends less in total than either, {{< var c16.method.tp.gb >}} GB, and is nevertheless the method that suffers most. Its traffic comes in {{< var c16.method.tp.messages >}} separate all-reduces, four in every layer, and each one stops the computing until it returns, because the next operation needs the result. Nothing overlaps. Each message also pays a fixed delay that this table does not count, and a network's delay is much longer than a direct link's. Sequence parallelism sends the same amount in the same places. This is the arithmetic behind the rule that tensor parallelism stays among the GPUs of one server.
+**Tensor parallelism** sends less in total than either, {{< var c16.method.tp.gb >}} GB, and is nevertheless the method that suffers most. Its traffic comes in {{< var c16.method.tp.messages >}} separate all-reduces, four in every layer, and each one stops the computing until it returns, because the next operation needs the result. Nothing overlaps. Each message also pays a fixed delay that this table does not count, and a network's delay is much longer than a direct link's. The sequence parallelism of @sec-sequence sends the same amount in the same places. This is the arithmetic behind the rule of @sec-tensor that tensor parallelism stays among the GPUs of one server.
 
-**Pipeline parallelism** sends one activation forward and one gradient back across each cut, {{< var c16.method.pp.gb >}} GB for this batch, about {{< var c16.dp_over_pp >}} times less than data parallelism. If the cut between two stages is placed at the boundary between the servers, the network carries only that. It is the natural method to lay across servers. What it pays is not bandwidth but the idle time of its bubble.
+**Pipeline parallelism** sends one activation forward and one gradient back across each cut, {{< var c16.method.pp.gb >}} GB for this batch, about {{< var c16.dp_over_pp >}} times less than data parallelism. If the cut between two stages is placed at the boundary between the servers, the network carries only that. It is the natural method to lay across servers. What it pays is not bandwidth but the idle time of its bubble, which @sec-pipeline measured.
 
-The two methods missing from the table depend on quantities that this small example does not fix. **Context parallelism** passes the keys and values of every layer between GPUs, an amount that grows with the length of the sequence, and does so in a ring that is only as fast as its slowest hop, so it shares the weakness of @fig-c16-ring. **Expert parallelism** sends tokens to wherever their experts are, four exchanges in every layer and each needed before computing can go on, so it behaves like tensor parallelism and is kept inside a server when it can be.
+The two methods missing from the table depend on quantities that this small example does not fix. **Context parallelism** (@sec-context) passes the keys and values of every layer between GPUs, an amount that grows with the length of the sequence, and does so in a ring that is only as fast as its slowest hop, so it shares the weakness of @fig-c16-ring. **Expert parallelism** (@sec-expert) sends tokens to wherever their experts are, four exchanges in every layer and each needed before computing can go on, so it behaves like tensor parallelism and is kept inside a server when it can be.
 
-Put together, the table draws the layout that large training jobs use. Tensor, sequence and expert parallelism, which talk often and cannot overlap, go on the fast links inside a server. Data parallelism and the pipeline go across the network. The order of ranks decides which GPUs are neighbours, which is why the node numbers given to the launchers are part of the design.
+Put together, the table draws the layout that large training jobs use, the one @sec-hybrid arrived at by its own arithmetic. Tensor, sequence and expert parallelism, which talk often and cannot overlap, go on the fast links inside a server. Data parallelism and the pipeline go across the network. The order of ranks decides which GPUs are neighbours, which is why the node numbers given to the launchers are part of the design.
 
 The computed times are best cases. A network does not deliver its full advertised speed, each message pays a delay before its first byte arrives, and other jobs may share the network. Two things pull the other way: several network cards in a server multiply the bandwidth, and communication that overlaps with computing costs less than its duration. None of these could be measured on one server.
 
@@ -276,7 +276,7 @@ A queue has a maximum running time, often a few hours or a day, and training a l
 
 {{< include _generated/code_c16_resumable.html >}}
 
-This only works if the training script cooperates. Each time it starts, it must look for its newest checkpoint and continue from there, and it must save checkpoints often enough that little is lost between the last one and the end of its turn. The chapter on checkpoints and failures covers how to save a distributed job so that it can be resumed. One detail is specific to a cluster: the next turn may be given different servers. Nothing a job needs may live on the local disk of a node, and the checkpoint must be on storage that every server can reach.
+This only works if the training script cooperates. Each time it starts, it must look for its newest checkpoint and continue from there, and it must save checkpoints often enough that little is lost between the last one and the end of its turn. @sec-checkpoints covers how to save a distributed job so that it can be resumed. One detail is specific to a cluster: the next turn may be given different servers. Nothing a job needs may live on the local disk of a node, and the checkpoint must be on storage that every server can reach.
 
 ## Check yourself
 

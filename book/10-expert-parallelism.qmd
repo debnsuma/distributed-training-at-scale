@@ -18,7 +18,7 @@ A **mixture of experts**, usually shortened to MoE, is that newsroom built into 
 
 Take an ordinary layer and leave attention alone. Replace the one feed-forward network with $E$ smaller ones, each of the usual shape. These are the **experts**. In front of them put a **router**: a single matrix with [D]{.dD} rows and $E$ columns. Multiplying a token's vector by the router gives $E$ numbers, one **score** for each expert.
 
-The token then visits only the $k$ experts with the highest scores. This rule is called **top-k** routing, and $k$ is small, typically 1 or 2, while $E$ may be 8, 64 or more. Each chosen expert produces an answer, a vector of [D]{.dD} numbers. The answers are added up, each weighted by a **share**. The shares come from a softmax over the chosen scores only, which is a way of turning any $k$ scores into $k$ positive numbers that add up to 1, the highest score getting the largest share.
+The token then visits only the $k$ experts with the highest scores. This rule is called **top-k** routing, and $k$ is small, typically 1 or 2, while $E$ may be 8, 64 or more. Each chosen expert produces an answer, a vector of [D]{.dD} numbers. The answers are added up, each weighted by a **share**. The shares come from a softmax over the chosen scores only, the same step that @sec-context took apart for attention, which is a way of turning any $k$ scores into $k$ positive numbers that add up to 1, the highest score getting the largest share.
 
 ::: {#fig-c10-dense-vs-moe}
 {{< include _generated/fig_c10_dense_vs_moe.html >}}
@@ -107,7 +107,7 @@ The experts suggest their own remedy. Each expert is a self-contained network th
 
 - each GPU holds $E$ / [G]{.dG} of the experts in every layer, with their gradients and optimizer state, and no part of any other expert,
 - each GPU holds a full copy of the router, which is tiny, and
-- each GPU starts the step with its own tokens, a different slice of the batch on each, as in data parallelism.
+- each GPU starts the step with its own tokens, a different slice of the batch on each, as in the data parallelism of @sec-data.
 
 Now a token is on one GPU and the expert it needs may be on another. Since each GPU has the router, it can decide where its own tokens must go without asking anyone. Then the tokens have to travel. A copy of the token's vector goes to the GPU that holds its expert, the expert runs there, and the answer travels back to where the token came from.
 
@@ -121,7 +121,7 @@ Rows of data each GPU sends to each other GPU for the tiny example. One row is o
 
 Each row of @fig-c10-send-matrix is a sender. GPU 0 has two tokens and therefore four visits to place, and the router has spread them over three GPUs. Only the visits on the diagonal need no travel, because the token already sits beside its expert: {{< var c10.tiny.staying >}} of the {{< var c10.tiny.visits >}}. The other {{< var c10.tiny.crossing >}} cross a link.
 
-Look at how irregular the table is. Every GPU sends something different to every other GPU, some pairs exchange nothing, and the column totals, which are the work each expert ends up with, range from {{< var c10.tiny.quietest_visits >}} to {{< var c10.tiny.busiest_visits >}}. An exchange of this kind is called an **all-to-all**. It is the odd one out among the collectives. When GPUs average their gradients, every GPU contributes a tensor of the same size and receives the same result, and the sizes are known before the program starts. In an all-to-all every pair of GPUs has its own amount to send, and the amounts are decided by the router, on the spot, from the data. They are different for every batch and every layer.
+Look at how irregular the table is. Every GPU sends something different to every other GPU, some pairs exchange nothing, and the column totals, which are the work each expert ends up with, range from {{< var c10.tiny.quietest_visits >}} to {{< var c10.tiny.busiest_visits >}}. An exchange of this kind is the **all-to-all** of @sec-collectives. It is the odd one out among the collectives. When GPUs average their gradients, every GPU contributes a tensor of the same size and receives the same result, and the sizes are known before the program starts. In an all-to-all every pair of GPUs has its own amount to send, and the amounts are decided by the router, on the spot, from the data. They are different for every batch and every layer.
 
 That has a practical consequence. A GPU cannot receive rows without knowing how many are coming, so before any token moves, the GPUs have to tell each other the counts: each one announces a row of @fig-c10-send-matrix and learns a column.
 
@@ -274,7 +274,7 @@ Three further variations are worth knowing by name. **Noisy gating** adds a litt
 
 ## Where expert parallelism fits
 
-Expert parallelism only divides the experts. The rest of the model, attention above all, still has to be handled some other way, so in practice it is one ingredient of several. It already contains data parallelism, since every GPU starts with its own tokens and the router's copies are kept identical by summing their gradients. It takes the place of tensor parallelism inside the feed-forward part: where a dense feed-forward network would have its matrices cut into slices across GPUs, a mixture is cut between whole experts. Attention can still be split by tensor parallelism, the layers by pipeline parallelism, and a long sequence by context parallelism, each along its own dimension.
+Expert parallelism only divides the experts. The rest of the model, attention above all, still has to be handled some other way, so in practice it is one ingredient of several. It already contains data parallelism, since every GPU starts with its own tokens and the router's copies are kept identical by summing their gradients. It takes the place of tensor parallelism inside the feed-forward part: where a dense feed-forward network would have its matrices cut into slices across GPUs, a mixture is cut between whole experts. Attention can still be split by the tensor parallelism of @sec-tensor, the layers by the pipeline parallelism of @sec-pipeline, and a long sequence by the context parallelism of @sec-context, each along its own dimension. @sec-hybrid is about how such combinations are laid out and chosen.
 
 The trade expert parallelism itself makes is this. It divides the largest part of a mixture-of-experts model cleanly over the GPUs while each GPU processes its own tokens. It pays with four exchanges per layer whose sizes are set by the data, and with a step time that is hostage to the router's fairness.
 

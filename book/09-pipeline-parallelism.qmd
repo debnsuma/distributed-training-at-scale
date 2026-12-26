@@ -57,7 +57,7 @@ Draw this as a timetable, with one row for each GPU and time running to the righ
 ::: {#fig-c09-naive}
 {{< include _generated/fig_c09_naive.html >}}
 
-Four batches sent through the pipeline one at a time. Read down any column: one GPU is working and three are waiting.
+Four batches sent through the pipeline one at a time. In every column one GPU is working and three are waiting.
 :::
 
 The timetable makes the problem impossible to miss. A batch occupies exactly one stage at a time, so in every tick exactly one GPU is busy. With 4 GPUs, each of them is idle three quarters of the time. This is an assembly line with a single car on it: every station but one is standing around.
@@ -70,7 +70,7 @@ A real assembly line does not wait for one car to be finished before starting th
 
 A pipeline can do the same if the batch is cut into smaller pieces. Split a batch of 32 sequences into 8 **microbatches** of 4 sequences each. GPU 0 runs microbatch 0 and passes it on, then immediately starts microbatch 1 while GPU 1 works on microbatch 0. After a few ticks every GPU has a microbatch of its own.
 
-Does cutting the batch change what is learned? It does not. The loss of a batch is the average of the losses of its examples, so the gradient of the batch is the average of the gradients of its microbatches. Each stage simply lets the gradients of the microbatches add up, and updates its weights once, after the last one. This is called **gradient accumulation**, and it is why the one-GPU baseline above was fed its step in pieces: the two runs do the same arithmetic.
+Does cutting the batch change what is learned? It does not. The loss of a batch is the average of the losses of its examples, so the gradient of the batch is the average of the gradients of its microbatches. Each stage simply lets the gradients of the microbatches add up, and updates its weights once, after the last one. This is the **gradient accumulation** that @sec-data used to build a large batch out of small ones, and it is why the one-GPU baseline above was fed its step in pieces: the two runs do the same arithmetic.
 
 The simplest timetable built on this idea is **fill and drain**, also known as the GPipe schedule or as all-forward-all-backward. Every stage runs the forward passes of all the microbatches, one after another, which fills the pipeline. Then every stage runs all the backward passes, which drains it.
 
@@ -104,7 +104,7 @@ The formula says how to shrink the bubble: make $M$ large compared with [G]{.dG}
 
 $$\text{speed-up} = \dG * \frac{M}{M + \dG - 1}$$
 
-which is [G]{.dG} only when the bubble is gone. For the single item of the previous section, send $M$ batches one at a time and the same counting gives an idle share of ([G]{.dG} - 1) / [G]{.dG} and a speed-up of exactly 1, as the timetable showed.
+which is [G]{.dG} only when the bubble is gone. For the single item on the line, send $M$ batches one at a time and the same counting gives an idle share of ([G]{.dG} - 1) / [G]{.dG} and a speed-up of exactly 1, as the timetable showed.
 
 ## What fill and drain does to memory
 
@@ -130,13 +130,13 @@ The whole schedule fits in one short function. Each stage is handed a list of jo
 
 {{< include _generated/code_c09_order.html >}}
 
-Two things in the animation deserve a second look. The first is the last frame: the step takes 22 ticks, the same as fill and drain. 1F1B does not shrink the bubble. It rearranges the same work, and the formula of the previous section holds for both schedules, which is why the script's table could count either one.
+Two things in the animation deserve a second look. The first is the last frame: the step takes 22 ticks, the same as fill and drain. 1F1B does not shrink the bubble. It rearranges the same work, and the bubble formula holds for both schedules, which is why the script's table could count either one.
 
 The second is the column of squares. GPU 0 holds four microbatches at most, GPU 1 three, GPU 2 two and GPU 3 one, and those numbers do not depend on $M$. In general stage $s$, counting from zero, holds at most [G]{.dG} - $s$ microbatches. The memory that fill and drain made proportional to the number of microbatches is now bounded by the number of stages. That removes the conflict: $M$ can be raised until the bubble is small, and activation memory stays where it was.
 
 ## Driving a real pipeline
 
-Now run it on real GPUs. One process is started for each GPU. `torchrun`, the launcher that comes with PyTorch, starts [G]{.dG} copies of the same script, and each copy is told its **rank**, a number from 0 to [G]{.dG} - 1. Rank $r$ builds stage $r$ on GPU $r$, asks `stage_order` for its own list of jobs, and works through it. No process is in charge. Each one knows only its own list, and the timetable emerges from the fact that a job cannot start until its input has arrived.
+Now run it on real GPUs. One process is started for each GPU. `torchrun`, the launcher that comes with PyTorch, starts [G]{.dG} copies of the same script, and each copy is told its **rank**, a number from 0 to [G]{.dG} - 1, as in @sec-data. Rank $r$ builds stage $r$ on GPU $r$, asks `stage_order` for its own list of jobs, and works through it. No process is in charge. Each one knows only its own list, and the timetable emerges from the fact that a job cannot start until its input has arrived.
 
 ::: {#fig-c09-step .column-page-right}
 {{< include _generated/panel_c09_step.html >}}
@@ -148,7 +148,7 @@ Blocks 2 and 3 are the `forward` and `backward` shown earlier. Block 1, the exch
 
 A message between two GPUs here is a meeting, not a letter. The sender cannot drop the tensor off and walk away: the call returns only when the neighbour has come to receive it. Most of the time that is harmless. A stage hands over the result of its last job, then waits for the input of its next one, in two calls.
 
-Now consider GPU 1 in the middle of 1F1B. It has just finished a forward pass and wants to hand the activation to GPU 2. Then it wants a gradient back from GPU 2 for its next job, a backward pass. At that same moment GPU 2 has just finished a backward pass and wants to hand that very gradient to GPU 1, and then to collect the activation. Each is standing at the door holding something for the other, waiting for the other to put out its hands. Neither call ever returns. This is a **deadlock**, and a job caught in one does not crash. It sits there, with every GPU reporting full activity, for ever.
+Now consider GPU 1 in the middle of 1F1B. It has just finished a forward pass and wants to hand the activation to GPU 2. Then it wants a gradient back from GPU 2 for its next job, a backward pass. At that same moment GPU 2 has just finished a backward pass and wants to hand that very gradient to GPU 1, and then to collect the activation. Each is standing at the door holding something for the other, waiting for the other to put out its hands. Neither call ever returns. This is a **deadlock**, the trap that the hand-built ring of @sec-collectives also had to avoid, and a job caught in one does not crash. It sits there, with every GPU reporting full activity, for ever.
 
 The cure is to make both transfers in a single call, `dist.batch_isend_irecv`, which takes a list of sends and receives and carries them out together. Both GPUs make the mirror-image call, and the two tensors pass each other on the link.
 
@@ -224,15 +224,15 @@ Per microbatch, each cut carries one activation forward and one gradient back, {
 
 How long does a message take? The one-at-a-time run answers that without a separate experiment. In that run exactly one GPU works at any moment, so any part of the step in which no GPU was computing went on handing tensors over. The last line of the output divides that time by the number of messages and gets at most {{< var c09.handover_ms >}} ms each. At that rate, every message that crosses a cut in a step of 8 microbatches costs about {{< var c09.network_step_ms >}} ms together, out of a step of {{< var c09.ofob_m8.step >}} ms. The time a pipeline loses, it loses to the bubble, not to the network.
 
-Compare that with a method that keeps a full copy of the model on every GPU and has the copies agree on their gradients at every step. The gradients of this model are {{< var c09.grad_mb >}} MB, {{< var c09.grad_over_message >}} times the size of one pipeline message, and such a method must move at least that much per GPU on every step, through a collective operation in which every GPU takes part. The size of a pipeline message does not depend on the size of the model at all. It depends on the batch and the width. Make the model ten times deeper and every stage holds ten times more weights, while the message at each cut stays exactly the same.
+Compare that with the data parallelism of @sec-data, which keeps a full copy of the model on every GPU and has the copies agree on their gradients at every step. The gradients of this model are {{< var c09.grad_mb >}} MB, {{< var c09.grad_over_message >}} times the size of one pipeline message, and such a method must move at least that much per GPU on every step, through an all-reduce in which every GPU takes part. The size of a pipeline message does not depend on the size of the model at all. It depends on the batch and the width. Make the model ten times deeper and every stage holds ten times more weights, while the message at each cut stays exactly the same.
 
-Two more properties make pipelines forgiving of poor links. A stage only ever talks to its two neighbours, so there is no operation that needs every GPU to be well connected to every other. And the messages are small: a link a hundred times slower than the one measured in @sec-cluster would still carry all the messages of that 8-microbatch step across a cut in about {{< var c09.slow_link_ms >}} ms. This is why, when a model is spread over several machines, the cuts between pipeline stages are the natural place to put the slow links between machines, keeping the fast links inside a machine for methods that talk more.
+Two more properties make pipelines forgiving of poor links. A stage only ever talks to its two neighbours, so there is no operation that needs every GPU to be well connected to every other. And the messages are small: a link a hundred times slower than the one measured in @sec-cluster would still carry all the messages of that 8-microbatch step across a cut in about {{< var c09.slow_link_ms >}} ms. This is why, when a model is spread over several machines, the cuts between pipeline stages are the natural place to put the slow links between machines, keeping the fast links inside a machine for methods that talk more. @sec-hybrid and @sec-many-machines both build on that.
 
 None of this makes the method free. Its costs are simply elsewhere:
 
 - **The bubble.** Some GPU time is always lost to filling and draining, and keeping the loss small needs many more microbatches than stages. That limits how many stages are worth having.
 - **Balance.** The line moves at the pace of its slowest stage. Stages must be cut to equal cost, not equal layer count, and a model with uneven layers makes that harder.
-- **Only depth is divided.** A stage still has to hold its layers and the full activations of every microbatch it has in hand. A single layer too big for one GPU cannot be helped by cutting between layers. This is why pipelines are commonly paired with activation recomputation, which keeps only a few activations and computes the rest again during the backward pass, trading time for memory.
+- **Only depth is divided.** A stage still has to hold its layers and the full activations of every microbatch it has in hand. A single layer too big for one GPU cannot be helped by cutting between layers. This is why pipelines are commonly paired with the activation recomputation of @sec-recompute, which keeps only a few activations and computes the rest again during the backward pass, trading time for memory.
 
 ## Shrinking the bubble further
 

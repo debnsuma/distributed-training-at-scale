@@ -10,11 +10,11 @@ Suppose you are handed a server with eight GPUs of 80 GB each and a model of {{<
 
 Now go through the methods one at a time and ask each whether it solves the problem alone.
 
-**Data parallelism** puts a complete copy of the model on every GPU and gives each copy a share of the batch. It talks the least: one exchange of gradients per step. But every GPU must hold the whole model, and this model does not fit on one. Data parallelism alone cannot even start.
+**Data parallelism** (@sec-data) puts a complete copy of the model on every GPU and gives each copy a share of the batch. It talks the least: one exchange of gradients per step. But every GPU must hold the whole model, and this model does not fit on one. Data parallelism alone cannot even start.
 
-**Tensor parallelism** cuts every large matrix into slices and gives each GPU one slice. Cut eight ways, each GPU holds an eighth of the weights, and the model fits easily. The price is paid inside every layer: the slices of a layer are useless without each other, so the GPUs must add up their partial results four times per layer in every training step. That is hundreds of exchanges in one step, and it needs the fastest links there are. Tensor parallelism alone would work here, but it would spend the whole machine on making one model fit when a quarter of the cutting would have done.
+**Tensor parallelism** (@sec-tensor) cuts every large matrix into slices and gives each GPU one slice. Cut eight ways, each GPU holds an eighth of the weights, and the model fits easily. The price is paid inside every layer: the slices of a layer are useless without each other, so the GPUs must add up their partial results four times per layer in every training step. That is hundreds of exchanges in one step, and it needs the fastest links there are. Tensor parallelism alone would work here, but it would spend the whole machine on making one model fit when a quarter of the cutting would have done.
 
-**Pipeline parallelism** gives each GPU a run of consecutive layers. It sends very little, one activation across each cut, but the stages wait for one another, and the more stages there are, the larger the share of time lost to waiting.
+**Pipeline parallelism** (@sec-pipeline) gives each GPU a run of consecutive layers. It sends very little, one activation across each cut, but the stages wait for one another, and the more stages there are, the larger the share of time lost to waiting.
 
 So each method has a ceiling. Data parallelism is limited by memory, tensor parallelism by the links, the pipeline by idle time. The way out is not to push one way of dividing the work to its limit. Cut the model just far enough that a piece fits on a GPU, using whichever cut is cheapest on this machine, and spend the GPUs that are left on copies.
 
@@ -48,11 +48,11 @@ How many layouts are there for eight GPUs? The first script of the chapter lists
 
 There are {{< var c12.layouts >}} ways to write 8 as a product of three numbers when the order matters, and it does matter: 4 * 2 * 1 is four copies of a two-stage pipeline, and 2 * 4 * 1 is two copies of a four-stage pipeline. Ten is few enough to measure them all, which this chapter does. With 64 GPUs there are 28 layouts, with 512 there are 55, and each trial at that scale is expensive. That is why the chapter ends with a way of choosing by arithmetic.
 
-The other methods of the book fit into the same picture. Sharding the training state, as ZeRO and FSDP do, adds no new cut: it changes what the copies store. Sequence parallelism rides on the tensor-parallel group. Context parallelism cuts a fourth dimension, the [S]{.dS} tokens of a sequence, and expert parallelism a fifth, the experts of a mixture-of-experts layer. With all five the product has five factors and each GPU has five coordinates. The code of this chapter stays with three, because three already show everything that is new.
+The other methods of the book fit into the same picture. Sharding the training state, as the ZeRO and FSDP of @sec-zero do, adds no new cut: it changes what the copies store. The sequence parallelism of @sec-sequence rides on the tensor-parallel group. The context parallelism of @sec-context cuts a fourth dimension, the [S]{.dS} tokens of a sequence, and the expert parallelism of @sec-expert a fifth, the experts of a mixture-of-experts layer. With all five the product has five factors and each GPU has five coordinates. The code of this chapter stays with three, because three already show everything that is new.
 
 ## Every GPU gets three coordinates
 
-When a job starts, each process is given a single number, its **rank**: 0, 1, 2 and so on up to [G]{.dG} - 1. With a layout, a process must turn its rank into three coordinates: which copy of the model it belongs to, which stage of that copy, and which slice of that stage.
+When a job starts, each process is given a single number, its **rank**, as in every chapter since @sec-collectives: 0, 1, 2 and so on up to [G]{.dG} - 1. With a layout, a process must turn its rank into three coordinates: which copy of the model it belongs to, which stage of that copy, and which slice of that stage.
 
 The conversion is the same arithmetic that turns a number of seconds into hours, minutes and seconds. The slice is the fastest-moving digit, the stage the next, the copy the slowest.
 
@@ -118,7 +118,7 @@ Three details in this function are worth a second look.
 
 The first is `before` and `after`. A GPU in the first stage reads token ids instead of receiving an activation, and a GPU in the last stage computes the loss instead of sending. A layout without a pipeline has one stage, which is both first and last, and the same function then runs an ordinary forward and backward pass with no message at all. The pure methods are not special cases in the code any more than in the notation.
 
-The second is the microbatches. A pipe is only worth having if its stages work at the same time, so each copy cuts its share of the batch into **microbatches** and sends them down the pipe one behind another. While the second stage works on microbatch 0, the first is already busy with microbatch 1. All the forward passes are done first, then all the backward passes. This is the plainest pipeline schedule there is, and it is enough to see how a pipe behaves inside a combination.
+The second is the microbatches. A pipe is only worth having if its stages work at the same time, so each copy cuts its share of the batch into **microbatches** and sends them down the pipe one behind another. While the second stage works on microbatch 0, the first is already busy with microbatch 1. All the forward passes are done first, then all the backward passes. This is the fill and drain of @sec-pipeline, the plainest pipeline schedule there is, and it is enough to see how a pipe behaves inside a combination.
 
 The third is the line that makes `fast`. Mixed precision keeps the weights in 32 bits and makes a 16-bit copy to compute with, as @sec-memory found. Here that copy is made once per step. Made once per forward pass, as the automatic setting does, a pipe would hold one copy of the weights for every microbatch in flight.
 
@@ -265,7 +265,7 @@ Choosing a layout. Each step is arithmetic until the last, which ends with a mea
 
 The ticks in @fig-c12-memory-small and @fig-c12-memory-large are this function. It was within {{< var c12.small.est_error >}}% of the measured peak for every layout of the smaller model and within {{< var c12.large.est_error >}}% for the larger, which is close enough for a decision that leaves a margin. Its one piece of fine print repays reading. Without a pipe, the gradients arrive during the backward pass as the activations leave, so the two never add up in full, as @sec-memory saw at its highest point. In a pipe they do: the gradient of the first microbatch is already held while the activations of all the others are still waiting.
 
-**Step 2: reach the batch you want.** The number of sequences in a step belongs to the training recipe, not to the hardware. The DP copies share it out, so each needs at least one sequence. If the batch you want is larger than the copies can hold in one go, the rest comes from accumulating gradients over several passes, which costs time and no memory.
+**Step 2: reach the batch you want.** The number of sequences in a step belongs to the training recipe, not to the hardware. The DP copies share it out, so each needs at least one sequence. If the batch you want is larger than the copies can hold in one go, the rest comes from accumulating gradients over several passes, as in @sec-recompute, which costs time and almost no extra memory.
 
 **Step 3: tune for speed.** Among the layouts that are left, estimate the time of a step and try the best few. The estimate needs the counts of the earlier section and four numbers that describe the machine.
 
@@ -301,14 +301,14 @@ The same reasoning extends to the methods this chapter did not run. Each has a n
 
 : Where each method sits in a layout. The order of the rows is the order of the coordinates, fastest-moving first. {#tbl-c12-axes}
 
-Some pairs fit together so well that they are nearly always used as one. Sequence parallelism shares the tensor-parallel group and removes the full-width activations that made 1 * 1 * 8 the fullest layout of this chapter. Slices inside each pipeline stage need no special handling, as the code showed. And sharding only the optimizer state across the copies, the mildest form of ZeRO, fits any layout that already averages gradients across them.
+Some pairs fit together so well that they are nearly always used as one. Sequence parallelism shares the tensor-parallel group and, as @sec-sequence measured, removes much of the full-width activations that made 1 * 1 * 8 the fullest layout of this chapter. Slices inside each pipeline stage need no special handling, as the code showed. And sharding only the optimizer state across the copies, the mildest form of ZeRO, fits any layout that already averages gradients across them.
 
 Other pairs fight.
 
 - **Full sharding with slices or a pipe.** FSDP and tensor parallelism both exist to shrink the weights on a GPU. Using both pays twice for one saving. And full sharding gathers each layer's weights just before using them, which a pipe would make it do again for every microbatch.
 - **Slices with many small microbatches.** Measured above: the message counts multiply.
 - **A long pipe with a small batch.** The time lost to filling and draining grows with the stages and shrinks with the microbatches. Many copies leave each copy few sequences to make microbatches from, so DP and PP compete for the same batch.
-- **Slices across a slow link.** The bytes of tensor parallelism do not shrink when the link gets slower. Past the edge of a server, the pipe's two streams per cut are the affordable way to split a model.
+- **Slices across a slow link.** The bytes of tensor parallelism do not shrink when the link gets slower. Past the edge of a server, the pipe's two streams per cut are the affordable way to split a model. @sec-many-machines puts numbers on that.
 
 ### Reading a real configuration
 

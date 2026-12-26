@@ -22,7 +22,7 @@ There are five such things, and it is worth being precise about each.
 
 - **The weights.** This is the obvious one. The weights are what the model has learned.
 - **The optimizer state.** @sec-memory showed that the Adam optimizer keeps two running averages for every weight, one of recent gradients and one of their squares, and uses them to decide the size and direction of each update. Those averages took thousands of steps to build. Without them the optimizer starts again from nothing.
-- **The step counter.** The size of each update is scaled by the **learning rate**, and the learning rate is not constant. It follows a **schedule**: small for the first few steps while the optimizer's averages settle, a period called **warm-up**, then large, then slowly falling. The schedule is a function of the step number, so a run that forgets its step number forgets where it is on the schedule.
+- **The step counter.** The size of each update is scaled by the **learning rate**, and the learning rate is not constant. It follows a **schedule**: small for the first few steps while the optimizer's averages settle, the **warm-up** that @sec-data introduced, then large, then slowly falling. The schedule is a function of the step number, so a run that forgets its step number forgets where it is on the schedule.
 - **The data position.** The run goes through its data in a shuffled order, and reshuffles for every pass. To continue, it must know the order of the current pass, how far into it it has got, and the state of the generator that will produce the next shuffle.
 - **The random generators.** This model uses **dropout**, which switches off a random selection of values in every step so that the model does not come to lean on any one of them. The selection comes from a random number generator. A generator is a machine with an internal state: each number it produces moves the state forward. To draw the same numbers after a restart as the run would have drawn without one, the state has to be saved too.
 
@@ -36,7 +36,7 @@ What a checkpoint holds. For each of the [P]{.dP} parameters it stores the weigh
 
 @fig-c13-contents shows the two scales involved. The weights and the optimizer state cost 12 bytes for every parameter, which for a large model is hundreds of gigabytes. The other three items together are a few kilobytes, and it is tempting to treat them as details. The experiment below shows otherwise.
 
-The figure also marks the one item that is different on every process. In this book a **rank** is one of the processes of a distributed job, each driving one GPU, and the job has [G]{.dG} of them. When all ranks hold the same copy of the model, the weights, the optimizer state, the step and the data position are identical everywhere, and one rank can save them for all. The random generators are not identical. Each rank is seeded differently, so that the [G]{.dG} ranks do not all make the same random choices, and so each has a generator state of its own to save.
+The figure also marks the one item that is different on every process. In this book a **rank** is one of the processes of a distributed job, each driving one GPU, and the job has [G]{.dG} of them, as @sec-collectives defined it. When all ranks hold the same copy of the model, the weights, the optimizer state, the step and the data position are identical everywhere, and one rank can save them for all. The random generators are not identical. Each rank is seeded differently, so that the [G]{.dG} ranks do not all make the same random choices, and so each has a generator state of its own to save.
 
 In code, the whole checkpoint is one dictionary:
 
@@ -130,19 +130,19 @@ The stages of saving and loading the largest of the four checkpoints, {{< var c1
 
 @fig-c13-save-parts splits the largest save and the largest load into their stages. Of the {{< var c13.save.big_s >}} seconds of the save, {{< var c13.save.to_host >}} went on copying the state to host memory, {{< var c13.save.write >}} on writing the file, and {{< var c13.save.disk >}} on waiting for the disk. Three things are worth noticing.
 
-The slowest stage is {{< var c13.save.slowest >}}. In the write, one processor core turns the tensors into the bytes of a file and hands them to the operating system. The stage that actually involves the disk, the wait, is shorter. So the limit on this machine is less the disk than the single process feeding it, and the next section puts that reading to the test.
+The slowest stage is {{< var c13.save.slowest >}}. In the write, one processor core turns the tensors into the bytes of a file and hands them to the operating system. The stage that actually involves the disk, the wait, is shorter. So the limit on this machine is less the disk than the single process feeding it, and @sec-checkpoints-writers puts that reading to the test.
 
 The wait for the disk is the stage a careless save leaves out. A program that skipped it would announce the checkpoint {{< var c13.save.disk >}} seconds before the checkpoint existed.
 
 Loading is nearly all reading: {{< var c13.save.read >}} of its {{< var c13.save.big_load_s >}} seconds. Putting the state back on the GPU takes {{< var c13.save.to_gpu >}} seconds, a small part of the whole.
 
-## One writer or every rank
+## One writer or every rank {#sec-checkpoints-writers}
 
 So far one process has written one file. With [G]{.dG} ranks there is a choice, and which way it goes depends on how the state is spread over them.
 
-In plain data parallelism every rank holds an identical copy of the model, and there is nothing to choose: one rank writes the shared state while the others wait, and each adds the few kilobytes that are its own.
+In the plain data parallelism of @sec-data every rank holds an identical copy of the model, and there is nothing to choose: one rank writes the shared state while the others wait, and each adds the few kilobytes that are its own.
 
-The methods that shard a model's state change the picture. With the optimizer state or the parameters themselves split across the ranks, as in ZeRO and FSDP, each rank holds only one part in [G]{.dG} of the state and no rank holds all of it. Now there are two ways to save.
+The methods that shard a model's state change the picture. With the optimizer state or the parameters themselves split across the ranks, as in the ZeRO and FSDP of @sec-zero, each rank holds only one part in [G]{.dG} of the state and no rank holds all of it. Now there are two ways to save.
 
 - **One writer.** Every rank sends its share to rank 0, which assembles the whole and writes one file. This gives one ordinary file, and it requires one GPU to hold, for a moment, everything that sharding was meant to keep off any single GPU.
 - **Every rank writes.** Each rank writes its own share to its own file, all at the same time. Nothing is sent between GPUs, and no rank holds more than its share.
@@ -211,7 +211,7 @@ The lowest point of @fig-c13-interval is at the interval the formula predicts, {
 
 Now the test that everything so far has prepared: take a real job on {{< var c13.run.gpus >}} GPUs, kill it without warning, start it again, and see whether it ends where an uninterrupted run ends.
 
-The job is `train.py`, a data-parallel run: every rank holds the same model, computes gradients on its own share of each batch, and averages them with the others through an all-reduce, the collective operation in which every rank contributes a tensor and every rank receives the sum. Two parts of the file matter here. The first is how it starts.
+The job is `train.py`, a data-parallel run as in @sec-data: every rank holds the same model, computes gradients on its own share of each batch, and averages them with the others through an all-reduce, the collective from @sec-collectives in which every rank contributes a tensor and every rank receives the sum. Two parts of the file matter here. The first is how it starts.
 
 {{< include _generated/code_c13_resume.html >}}
 

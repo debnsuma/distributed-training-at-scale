@@ -6,7 +6,7 @@ Data parallelism gives every GPU a complete copy of the weights, the gradients a
 
 ## Eight GPUs, eight copies
 
-Recall how data parallelism works. Every GPU holds the whole model. A batch is cut into [G]{.dG} slices, one for each of the [G]{.dG} GPUs, and each GPU runs the forward and backward pass on its own slice. The GPUs then average their gradients, every GPU applies the same update to its own copy of the weights, and the copies stay identical. The gain is speed: [G]{.dG} slices are processed in the time of one.
+Recall from @sec-data how data parallelism works. Every GPU holds the whole model. A batch is cut into [G]{.dG} slices, one for each of the [G]{.dG} GPUs, and each GPU runs the forward and backward pass on its own slice. The GPUs then average their gradients, every GPU applies the same update to its own copy of the weights, and the copies stay identical. The gain is speed: [G]{.dG} slices are processed in the time of one.
 
 Now look at what that arrangement does with memory. @sec-memory counted what training holds for every parameter with 32-bit numbers and the Adam optimizer: 4 bytes for the weight, 4 for its gradient and 8 for the two running averages that Adam keeps. Sixteen bytes in all. Under data parallelism, each GPU holds all sixteen.
 
@@ -64,7 +64,7 @@ Nothing here is free, and the rest of the chapter is about the price. Every shar
 
 ## Three collectives, on numbers small enough to read
 
-A **collective** is an operation that all the GPUs perform together on a vector that each of them holds. ZeRO is built from three of them, and the differences between the three are the differences between the stages, so it is worth seeing them on numbers before using them on a model.
+A **collective**, as @sec-collectives defined it, is an operation that all the GPUs perform together on a vector that each of them holds. ZeRO is built from the three that chapter said to know by heart, and the differences between the three are the differences between the stages, so it is worth seeing them on numbers before using them on a model.
 
 - **All-reduce.** Every GPU contributes a whole vector, and every GPU ends with the whole sum. This is what data parallelism uses to average gradients.
 - **Reduce-scatter.** Every GPU contributes a whole vector, and each GPU ends with *its own share* of the sum. The sum is computed, but no GPU receives all of it.
@@ -80,7 +80,7 @@ The second script runs all three on four GPUs, each holding a vector of 8 number
 
 {{< include _generated/out_c05_collectives_g4.html >}}
 
-Read the reduce-scatter block carefully, because it is the heart of stage 2. The sum of the first number across the four GPUs is 1111, and after the reduce-scatter it sits on GPU 0 and nowhere else. GPU 1 has the third and fourth sums and has never seen the first. Each GPU holds 2 numbers where an all-reduce would have left 8. The last block confirms the identity drawn in @fig-c05-collectives: gathering those shares gives back what the all-reduce produced, and the script stops with an error if it does not.
+Read the reduce-scatter block carefully, because it is the heart of stage 2. The sum of the first number across the four GPUs is 1111, and after the reduce-scatter it sits on GPU 0 and nowhere else. GPU 1 has the third and fourth sums and has never seen the first. Each GPU holds 2 numbers where an all-reduce would have left 8. The last block confirms the identity of @sec-collectives, drawn again in @fig-c05-collectives: gathering those shares gives back what the all-reduce produced, and the script stops with an error if it does not.
 
 That identity is also a statement about cost. An all-reduce has to do the work of both halves: combine everyone's numbers, then deliver the result to everyone. A reduce-scatter does only the first half and an all-gather only the second. The script times each of them on a vector of 1 GB, here with all eight GPUs.
 
@@ -301,9 +301,9 @@ PyTorch has shipped this idea twice, and both forms are in use, so it helps to r
 
 The older form wraps a module in a class. Inside the wrapper, all the parameters of a unit are joined end to end into one flat vector and the vector is cut into shares, exactly as the `Unit` class of this chapter does. The newer form is the `fully_shard` function used above. It leaves the module's class alone and cuts each parameter separately, along its first dimension, so that a matrix of 2,048 rows on 8 GPUs leaves 256 rows on each. What the optimizer and a checkpoint see is then a set of ordinary named parameters of smaller shape, and not an anonymous flat vector. That makes it possible to save a checkpoint as one file of shares for each GPU, without ever assembling the full model in one place, and to treat individual parameters differently, for instance freezing some. The newer form also releases memory at a fixed point in the step, where the older one left it to PyTorch's bookkeeping, which makes its peak more predictable. The mechanism underneath, gather and use and release and reduce-scatter, is identical in both, and so is the memory arithmetic of this chapter.
 
-The newer form describes the GPUs it runs on with an object called a **device mesh**: a grid that gives every GPU a position. For everything so far the grid has one row of [G]{.dG} GPUs. The next section gives it two.
+The newer form describes the GPUs it runs on with an object called a **device mesh**: a grid that gives every GPU a position. For everything so far the grid has one row of [G]{.dG} GPUs. @sec-zero-hybrid gives it two.
 
-## Hybrid sharding: share within a group, copy across groups
+## Hybrid sharding: share within a group, copy across groups {#sec-zero-hybrid}
 
 Sharding over all [G]{.dG} GPUs makes every gather touch every GPU. Inside one server, where every pair of GPUs has a fast direct link, that is fine. Across servers it is not, because the links between servers are much slower than the links inside one, and stage 3 sends the weights over them twice a step.
 
@@ -332,7 +332,7 @@ Three more ideas extend ZeRO in directions this machine cannot usefully measure.
 
 The measurements suggest a simple order of preference. If the model and a useful batch fit under plain data parallelism, there is no memory problem to solve, although sharing out the optimizer state is still worth a look for its cheaper optimizer step. If they do not fit, stage 2 is the first thing to try: it removes most of the gradients and optimizer state for about the communication that data parallelism already pays. Stage 3, which in PyTorch means FSDP, is for when the weights themselves are the problem, and it is the only stage whose memory keeps falling as GPUs are added. Its extra all-gather is cheap on fast links and expensive on slow ones, so on a cluster of many servers the choice between stage 2, stage 3 and hybrid sharding is really a question about the network.
 
-None of the stages helps with activations. A model whose activations do not fit for even one sequence needs a different kind of method, one that splits the computation itself across GPUs and not only the state.
+None of the stages helps with activations. A model whose activations do not fit for even one sequence needs a different kind of method, one that splits the computation itself across GPUs and not only the state. Those methods begin with @sec-tensor.
 
 ## Check yourself
 

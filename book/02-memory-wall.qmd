@@ -73,7 +73,7 @@ The first script of the chapter does this arithmetic. It needs no GPU.
 
 {{< include _generated/out_bytes.html >}}
 
-The top half of the output is the model built in this chapter: {{< var model.weights_gb >}} GB of weights turns into {{< var model.train_gb >}} GB once gradients and optimizer state are added. The bottom half applies the same multiplication to three well-known model sizes, and we will come back to it at the end.
+The top half of the output is the model built in this chapter: {{< var model.weights_gb >}} GB of weights turns into {{< var model.train_gb >}} GB once gradients and optimizer state are added. The bottom half applies the same multiplication to three well-known model sizes, which the last section of this chapter takes up.
 
 ## Checking it on a GPU
 
@@ -140,15 +140,15 @@ The last script measures how much a forward pass adds as the sequences get longe
 Memory added by one forward pass for a batch of {{< var step.batch >}} sequences, measured on the {{< var a100.name >}}.
 :::
 
-Start with the 32-bit figures, which behaves exactly as one would hope. Every time the sequences double in length, the memory doubles. Activations are in proportion to the number of tokens in the batch, and that makes the batch the one real lever on memory. When a job runs out of memory, shortening the sequences or shrinking the batch is what brings it back, because nothing else can give.
+Start with the 32-bit figures, which behave exactly as one would hope. Every time the sequences double in length, the memory doubles. Activations are in proportion to the number of tokens in the batch, and that makes the batch the one real lever on memory. When a job runs out of memory, shortening the sequences or shrinking the batch is what brings it back, because nothing else can give.
 
 That lever is not free, which is why it is not simply set to its minimum. A larger batch lets each step learn from more examples, so training needs fewer steps to make the same progress. A smaller batch saves memory and pays for it in time. This tension between memory and speed comes back again and again in distributed training.
 
-Now the 16-bit figures, which holds a real surprise. At 256 tokens, mixed precision uses *more* memory than 32-bit, by a full gigabyte. At 512 tokens the two are level. Only for longer sequences does mixed precision come out ahead, and then its lead keeps growing.
+Now the 16-bit figures, which hold a real surprise. At 256 tokens, mixed precision uses *more* memory than 32-bit, by a full gigabyte. At 512 tokens the two are level. Only for longer sequences does mixed precision come out ahead, and then its lead keeps growing.
 
 What is going on? In PyTorch, mixed precision does not convert the model to 16 bits. The weights stay in 32 bits, because the optimizer needs that precision to apply very small updates. Instead, each layer makes a 16-bit *copy* of its weights at the moment it runs, and those copies have to be kept until the backward pass has used them. So mixed precision does two things at once. It halves the activations, and it adds a temporary 16-bit copy of the whole model, about 2 bytes for every parameter. With short sequences there are few activations to halve, so the extra copy is the larger effect. With long sequences the saving wins.
 
-Two lessons come out of this small table. The first is specific: mixed precision is used at least as much for its *speed*, which the previous chapter measured, as for its memory, and it does nothing at all for the sixteen bytes per parameter. Weights, gradients and optimizer state are 32-bit throughout. The second is general: a claim such as "this setting halves memory" describes a tendency, and whether it holds for a particular job is something to measure, not assume.
+Two lessons come out of this small table. The first is specific: mixed precision is used at least as much for its *speed*, which @sec-cluster measured, as for its memory, and it does nothing at all for the sixteen bytes per parameter. Weights, gradients and optimizer state are 32-bit throughout. The second is general: a claim such as "this setting halves memory" describes a tendency, and whether it holds for a particular job is something to measure, not assume.
 
 ## Why one GPU is not enough
 
@@ -173,7 +173,7 @@ The larger rows are not close calls. The state of a 70 billion parameter model n
 
 This is the **memory wall**. It is not the kind of shortage that next year's GPU fixes, because for years models have grown much faster than the memory of a GPU. The only way past it is to stop asking one GPU to hold everything, and to spread the model's state, or its activations, or both, over several GPUs.
 
-Every way of doing that has the same form. It saves memory on each GPU, and it pays for the saving by sending data between GPUs. The previous chapter measured what that communication costs on this machine. This chapter has measured what the memory is spent on. Between them they are the two sides of every trade-off in distributed training.
+Every way of doing that has the same form. It saves memory on each GPU, and it pays for the saving by sending data between GPUs. @sec-cluster measured what that communication costs on this machine. This chapter has measured what the memory is spent on. Between them they are the two sides of every trade-off in distributed training.
 
 ## Check yourself
 

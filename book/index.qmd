@@ -24,7 +24,7 @@ Most explanations of distributed training stop at the idea. This one connects ev
 
 ## How to read it
 
-Read a chapter with a terminal open. Each one ends with the commands that reproduce its numbers. The code lives in the same repository as the book, one folder per chapter.
+Read a chapter with a terminal open. Every script a chapter mentions is in the folder of the same name in the code repository, and running it reproduces the chapter's numbers.
 
 You need Python, a little PyTorch, and a rough idea of how a neural network is trained. The parts that matter here are explained again where they are needed.
 
@@ -34,7 +34,7 @@ Every size that matters has a letter, and every letter has a colour. The colour 
 
 | Letter | Meaning |
 |---|---|
-| [S]{.dS} | Sequence length: the number of tokens so far |
+| [S]{.dS} | Sequence length: the number of tokens in one sequence |
 | [D]{.dD} | Model width: the length of the vector that represents one token |
 | [H]{.dH} | Number of attention heads |
 | [d]{.dd} | Head width, [D]{.dD} / [H]{.dH} |

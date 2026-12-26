@@ -13,9 +13,9 @@ It helps to think of a kitchen and a dining room. The GPUs are the diners, and m
 - the **supply**: tokens per second the host can prepare and hand over, and
 - the **demand**: tokens per second the model can consume once the batch is on the GPU.
 
-Training runs at the smaller of the two. A job where the supply is the smaller one is called **data-bound**, and it is an annoying kind of slow job, because everything looks healthy. Nothing crashes. The loss goes down. The GPUs are simply idle for part of every step.
+Training runs at the smaller of the two. A job where the supply is the smaller one is called **data-bound**, the name @sec-scaling gave to a step that waits for its loader, and it is an annoying kind of slow job, because everything looks healthy. Nothing crashes. The loss goes down. The GPUs are simply idle for part of every step.
 
-With several GPUs there is a second problem, about correctness instead of speed. In data parallelism every GPU holds a copy of the model and works on its own slice of the data. Each GPU is driven by its own process, called a **rank**: rank 0 drives GPU 0, rank 3 drives GPU 3. Every rank reads the dataset by itself, and nothing in that arrangement stops two ranks from reading the same samples. If they do, eight GPUs are not learning from eight times the data. They are partly repeating each other.
+With several GPUs there is a second problem, about correctness instead of speed. In the data parallelism of @sec-data every GPU holds a copy of the model and works on its own slice of the data. Each GPU is driven by its own process, called a **rank** since @sec-collectives: rank 0 drives GPU 0, rank 3 drives GPU 3. Every rank reads the dataset by itself, and nothing in that arrangement stops two ranks from reading the same samples. If they do, eight GPUs are not learning from eight times the data. They are partly repeating each other.
 
 ::: {#fig-c15-stages}
 {{< include _generated/fig_c15_stages.html >}}
@@ -152,7 +152,7 @@ It does so for two payloads. One is a batch from this chapter, {{< var c15.batch
 ::: {#fig-c15-copy}
 {{< include _generated/fig_c15_copy.html >}}
 
-A 256 MB copy from the host to a GPU of the {{< var a100.name >}}, from ordinary and from pinned memory, beside the rate measured in the first chapter.
+A 256 MB copy from the host to a GPU of the {{< var a100.name >}}, from ordinary and from pinned memory, beside the rate measured in @sec-cluster.
 :::
 
 Take the large payload first. From ordinary memory it moves at {{< var c15.copy.big_ordinary >}} GB per second, and from pinned memory at {{< var c15.copy.big_pinned >}}, which is {{< var c15.copy.big_gain >}} times the rate and agrees with the {{< var c15.copy.chapter1 >}} GB per second of @sec-cluster. In the third line the call returned after {{< var c15.copy.big_return_ms >}} ms while the data needed {{< var c15.copy.big_pinned_ms >}} ms to arrive: the difference is time the training process gets back. Pinning itself is not free. Pinning the 256 MB took {{< var c15.copy.big_pin_ms >}} ms, which is why the loader does it in a helper thread.
@@ -173,7 +173,7 @@ On the {{< var spark.name >}} the same script finds a single socket, and its cop
 
 Everything so far measured one stage alone. The last script puts the road together and trains.
 
-The loop is data parallelism as the chapter on it built it: every rank computes a gradient from its own batch, the gradients are averaged with an all-reduce, and every rank applies the same update. What is new is where the batch comes from, and the clock readings that split every step into three parts: waiting for the batch, computing, and the all-reduce.
+The loop is data parallelism as @sec-data built it: every rank computes a gradient from its own batch, the gradients are averaged with an all-reduce, and every rank applies the same update. What is new is where the batch comes from, and the clock readings that split every step into three parts: waiting for the batch, computing, and the all-reduce.
 
 ::: {#fig-c15-loop .column-page-right}
 {{< include _generated/panel_c15_loop.html >}}
@@ -181,7 +181,7 @@ The loop is data parallelism as the chapter on it built it: every rank computes 
 One step of the training loop. The time between `t0` and `t1` is spent waiting for data, and the time between `t2` and `t3` in the all-reduce. The rest is computing.
 :::
 
-Block 1 is the whole input pipeline as the training loop sees it: one call that returns when a batch is ready. If the loader has a batch waiting, the call returns immediately. If not, the loop stands still, and so does the GPU. The time spent in that call is the **waiting time**.
+Block 1 is the whole input pipeline as the training loop sees it: one call that returns when a batch is ready. If the loader has a batch waiting, the call returns immediately. If not, the loop stands still, and so does the GPU. The time spent in that call is the **waiting time**. @sec-scaling booked the same time as the data part of a step.
 
 The loader is the shard from the start of the chapter attached to one of the two sources:
 
@@ -217,7 +217,7 @@ With no workers, {{< var c15.g8.w0.wait >}}% of every step is waiting for the ba
 
 Look again at the first rows of the text source, and this time at the all-reduce column. When the batch was already on the GPU the all-reduce took {{< var c15.g8.ready_sync >}} ms. With no workers it took {{< var c15.g8.w0.sync_ms >}} ms, with 1 worker for each rank {{< var c15.g8.w1.sync_ms >}} ms, and with 2 workers {{< var c15.g8.w2.sync_ms >}} ms. The gradients did not get bigger and the links did not get slower. So where did the time go?
 
-An all-reduce needs every rank to arrive. Batches do not become ready at the same moment on every rank, and with workers they arrive in bursts: at a given step one rank finds a batch waiting in its queue and another finds its queue empty. The lucky rank records almost no waiting, runs its forward and backward pass, enters the all-reduce, and stands there until the unlucky rank has caught up. Its GPU is idle for exactly as long as the other rank's loader was late, but the idle time is booked under communication.
+An all-reduce needs every rank to arrive. Batches do not become ready at the same moment on every rank, and with workers they arrive in bursts: at a given step one rank finds a batch waiting in its queue and another finds its queue empty. The lucky rank records almost no waiting, runs its forward and backward pass, enters the all-reduce, and stands there until the unlucky rank has caught up. Its GPU is idle for exactly as long as the other rank's loader was late, but the idle time is booked under communication. @sec-scaling separated the two by comparing the moments at which the ranks were ready. The loop here does not, so the stall shows in the all-reduce column.
 
 ::: {#fig-c15-wait}
 {{< include _generated/fig_c15_wait.html >}}

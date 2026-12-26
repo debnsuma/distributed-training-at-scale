@@ -6,7 +6,7 @@ Tensor parallelism cuts the big weight matrices of a model across GPUs, and with
 
 ## A saving that stops short
 
-@sec-memory ended at a wall: a large model's weights, gradients and optimizer state do not fit on one GPU, and the activations of a batch come on top. One way through is **tensor parallelism**, which splits the model itself. Each of [G]{.dG} GPUs keeps one share of every large weight matrix, and the GPUs work on the same batch together, layer by layer.
+@sec-memory ended at a wall: a large model's weights, gradients and optimizer state do not fit on one GPU, and the activations of a batch come on top. One way through is the **tensor parallelism** of @sec-tensor, which splits the model itself. Each of [G]{.dG} GPUs keeps one share of every large weight matrix, and the GPUs work on the same batch together, layer by layer.
 
 It is natural to expect that a model cut into eight shares needs an eighth of the memory on each GPU. For the weights, that is very nearly what happens. For the activations it is not. The model built in this chapter has {{< var c07.params >}} billion parameters. On a single GPU, one forward pass over a batch of {{< var c07.batch >}} sequences of {{< var c07.tokens >}} tokens leaves {{< var c07.g1.tp_act >}} GB of activations waiting for the backward pass. Split across eight GPUs with tensor parallelism, each GPU still holds {{< var c07.g8.tp_act >}} GB. An eighth would have been {{< var c07.eighth >}} GB.
 
@@ -14,7 +14,7 @@ Something is not being divided. This chapter finds out what, and then divides it
 
 ## Tensor parallelism in one picture
 
-Nearly all of a transformer's parameters sit in a handful of large matrices inside each layer: the query, key, value and output matrices of attention, and the two matrices of the feed-forward part. Tensor parallelism splits these matrices in pairs, and the feed-forward part shows the idea most plainly.
+Nearly all of a transformer's parameters sit in a handful of large matrices inside each layer: the query, key, value and output matrices of attention, and the two matrices of the feed-forward part. Tensor parallelism splits these matrices in pairs, and the feed-forward part shows the idea most plainly. @sec-tensor built this one step at a time. What follows is a reminder, in the words this chapter's code uses: a column-split layer is the column cut of that chapter, a row-split layer is its row cut, a partial sum is what it called a full-width term, and the split layers are its split region.
 
 The feed-forward part is two matrices in a row. The first takes a token's [D]{.dD} numbers and produces a wider row of $F$ numbers, the **hidden** activation. The second takes those $F$ numbers back down to [D]{.dD}.
 
@@ -22,7 +22,7 @@ The feed-forward part is two matrices in a row. The first takes a token's [D]{.d
 
 **The second matrix is split by rows.** Each GPU keeps the rows that match the hidden numbers it already holds. Here a small example helps. One number of the final output is a sum of products, one product for each hidden number. Suppose there are four of them: $1 * 5 + 2 * 6 + 3 * 7 + 4 * 8 = 70$. GPU 0 holds the first two hidden numbers and computes $1 * 5 + 2 * 6 = 17$. GPU 1 holds the last two and computes $3 * 7 + 4 * 8 = 53$. Neither GPU has the answer. Each has a **partial sum**: a tensor of the full output shape whose values are incomplete. Adding the two gives 70.
 
-That addition is the one moment the GPUs must talk. The collective that does it is an **all-reduce**: every GPU puts in a tensor of the same shape, and every GPU comes away with the sum.
+That addition is the one moment the GPUs must talk. The collective that does it is the **all-reduce** of @sec-collectives: every GPU puts in a tensor of the same shape, and every GPU comes away with the sum.
 
 ::: {#fig-c07-tp}
 {{< include _generated/fig_c07_tp_recap.html >}}
@@ -72,7 +72,7 @@ The split layers have not changed, though, and they still need every token: atte
 
 ## An all-reduce is two collectives glued together
 
-The answer comes from looking closely at the all-reduce that tensor parallelism already pays for.
+The answer comes from looking closely at the all-reduce that tensor parallelism already pays for. @sec-collectives showed that an all-reduce is a reduce-scatter followed by an all-gather, and that identity is the whole trick. Here are the two halves again.
 
 A **reduce-scatter** starts like an all-reduce, with every GPU holding a full-size piece. The pieces are added, but each GPU receives only its own share of the sum. An **all-gather** is the opposite movement: every GPU holds one share, and afterwards every GPU holds all the shares joined together.
 
@@ -92,7 +92,7 @@ The same exchange done two ways. Sequence parallelism runs the first half of the
 
 After a row-split layer, only the reduce-scatter runs: the partial sums are added, and each GPU is left with the finished values for its own tokens. The small steps run on that share. Just before the next column-split layer, the all-gather gives every GPU all the tokens again.
 
-What does it cost in communication? The last lines of the output count it. When a collective runs round a ring of GPUs, one trip round the ring moves ([G]{.dG} - 1) / [G]{.dG} of the tensor out of each GPU. A reduce-scatter is one trip, an all-gather is one trip, and an all-reduce is both. For the tensor of 8 numbers in the example, an all-reduce makes each GPU send {{< var c07.tiny_all_reduce >}} numbers, and the reduce-scatter and the all-gather send {{< var c07.tiny_half >}} each. Sequence parallelism does not add communication to tensor parallelism. It takes the communication that was already there and leaves a gap in the middle of it.
+What does it cost in communication? The last lines of the output count it, with the ring arithmetic of @sec-collectives. When a collective runs round a ring of GPUs, one trip round the ring moves ([G]{.dG} - 1) / [G]{.dG} of the tensor out of each GPU. A reduce-scatter is one trip, an all-gather is one trip, and an all-reduce is both. For the tensor of 8 numbers in the example, an all-reduce makes each GPU send {{< var c07.tiny_all_reduce >}} numbers, and the reduce-scatter and the all-gather send {{< var c07.tiny_half >}} each. Sequence parallelism does not add communication to tensor parallelism. It takes the communication that was already there and leaves a gap in the middle of it.
 
 ## One block in motion
 
@@ -108,7 +108,7 @@ In the reduce-scatter frame, each GPU sends away the two rows it will *not* keep
 
 ## From the picture to the code
 
-The model is an ordinary small GPT written for one GPU, in `tiny_gpt.py`. The only unusual thing in its block is a step called `enter`, a doorway that the activation passes through on its way into the big matrices. On one GPU the doorway does nothing. Everything that follows is in `seqpar.py`.
+The model is an ordinary small language model written for one GPU, in `tiny_gpt.py`. The only unusual thing in its block is a step called `enter`, a doorway that the activation passes through on its way into the big matrices. On one GPU the doorway does nothing. Everything that follows is in `seqpar.py`.
 
 ::: {#fig-c07-block .column-page-right}
 {{< include _generated/panel_c07_block.html >}}
@@ -182,7 +182,7 @@ The fourth script runs real training steps on the {{< var c07.params >}} billion
 
 {{< include _generated/out_c07_train_g8.html >}}
 
-**Memory.** The activations on each GPU fall from {{< var c07.g8.tp_act >}} GB to {{< var c07.g8.sp_act >}} GB, a saving of {{< var c07.g8.saved_pct >}} per cent. The weights do not change.
+**Memory.** The activations on each GPU fall from {{< var c07.g8.tp_act >}} GB to {{< var c07.g8.sp_act >}} GB, a saving of {{< var c07.g8.saved_pct >}} percent. The weights do not change.
 
 **Communication volume.** The two "sent by the blocks" figures are the same, {{< var c07.g8.tp_sent >}} GB from each GPU in one step. The script counts every collective and applies the ring arithmetic: {{< var c07.g8.sp_calls >}} collectives in a step in place of {{< var c07.g8.tp_calls >}}, each reduce-scatter and all-gather moving half of what an all-reduce moves. The one genuine addition is the last line of the second group, {{< var c07.g8.sp_shared_mb >}} MB for the gradients of the parameters that every GPU keeps whole.
 
@@ -231,9 +231,9 @@ Eight GPUs make the step {{< var c07.g8.speedup >}} times shorter, not eight tim
 
 ## Where it stops
 
-Sequence parallelism has a clear edge, and the trace already showed it. It shares out the tensors *between* the split layers. Inside them, every GPU still works on every token, and one tensor in there behaves differently from all the others: the table of attention weights, of shape {{< var c07.t8.weights_shape >}} on eight GPUs, which has one entry for every *pair* of tokens. Double the sequence length and every other activation in this chapter doubles. That one quadruples. For long sequences it becomes the largest thing a GPU holds, and sequence parallelism, despite its name, leaves it whole. Cutting that table means splitting the sequence inside attention itself, which is a different method.
+Sequence parallelism has a clear edge, and the trace already showed it. It shares out the tensors *between* the split layers. Inside them, every GPU still works on every token, and one tensor in there behaves differently from all the others: the table of attention weights, of shape {{< var c07.t8.weights_shape >}} on eight GPUs, which has one entry for every *pair* of tokens. Double the sequence length and every other activation in this chapter doubles. That one quadruples. For long sequences it becomes the largest thing a GPU holds, and sequence parallelism, despite its name, leaves it whole. Cutting that table means splitting the sequence inside attention itself, which is a different method, the context parallelism of @sec-context.
 
-The other limit is the pair of gathered copies in each block. Together with the untouched tensors inside the split layers, they are why the saving on eight GPUs is {{< var c07.g8.saved_pct >}} per cent and not seven eighths.
+The other limit is the pair of gathered copies in each block. Together with the untouched tensors inside the split layers, they are why the saving on eight GPUs is {{< var c07.g8.saved_pct >}} percent and not seven eighths.
 
 Within those limits there is little to weigh. Sequence parallelism is built from tensor parallelism's own all-reduces, so it cannot be used without it. Given tensor parallelism, it moves the same data, removes duplicated work, and takes a growing share off the activations, for the price of one small all-reduce of gradients in each step. That is why it is normally switched on wherever tensor parallelism is used.
 

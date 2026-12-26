@@ -18,7 +18,7 @@ Take a concrete case. A long document, or the source code of a mid-sized project
 
 {{< include _generated/out_c08_table.html >}}
 
-Read down the top half. Each time the sequence doubles, the table of scores becomes four times larger. At {{< var c08.mid >}} tokens it is {{< var c08.table.t32768 >}} GB and fits. One doubling later it is {{< var c08.table.t65536 >}} GB and does not. The bottom half of the output is about the cure, and we will return to it.
+Read down the top half. Each time the sequence doubles, the table of scores becomes four times larger. At {{< var c08.mid >}} tokens it is {{< var c08.table.t32768 >}} GB and fits. One doubling later it is {{< var c08.table.t65536 >}} GB and does not. The bottom half of the output is about the cure, and @sec-context-gather reads it.
 
 ::: {#fig-c08-square}
 {{< include _generated/fig_c08_square.html >}}
@@ -42,7 +42,7 @@ Two remarks before going on. Production attention code avoids storing this table
 
 ## Cut the sequence and keep it cut
 
-**Context parallelism** does exactly that. With [G]{.dG} GPUs, each GPU takes $\dS / \dG$ tokens of the one sequence and holds only those, through every layer, from the first to the last.
+**Context parallelism** does exactly that. With [G]{.dG} GPUs, each GPU takes $\dS / \dG$ tokens of the one sequence and holds only those, through every layer, from the first to the last. The sequence parallelism of @sec-sequence also deals out tokens, but only between the split layers of tensor parallelism, and it gathers them all again before attention. Context parallelism keeps them apart inside attention too.
 
 ::: {#fig-c08-split}
 {{< include _generated/fig_c08_split.html >}}
@@ -62,9 +62,9 @@ Every score of a causal attention layer for 16 tokens on 4 GPUs. A row is a quer
 
 GPU 0 is lucky: its tokens come first, so every key they may look at is at home. GPU 3 needs the keys and values of all three other GPUs. So keys and values have to travel, and there is a simple way to move them and a better one.
 
-## The simple fix: gather everything
+## The simple fix: gather everything {#sec-context-gather}
 
-The chapter on collectives introduced the **all-gather**: every GPU contributes one piece, and every GPU ends up holding all the pieces. It is the obvious tool. Each GPU keeps its own queries, all-gathers the keys and the values, and has everything its queries need.
+@sec-collectives introduced the **all-gather**: every GPU contributes one piece, and every GPU ends up holding all the pieces. It is the obvious tool. Each GPU keeps its own queries, all-gathers the keys and the values, and has everything its queries need.
 
 {{< include _generated/code_c08_gathered.html >}}
 
@@ -180,7 +180,7 @@ One inefficiency is left. As described so far, a GPU folds in a block, passes it
 
 {{< include _generated/code_c08_pass_on.html >}}
 
-The call returns at once, with two tickets to wait on later. The one subtlety is that the send and the receive are queued together, in a single call. If every GPU in a ring first sent and only then received, each send would wait for a receiver that is itself busy sending, all the way round, and the ring could lock up for ever. With that helper, ring attention on one GPU is a short loop.
+The call returns at once, with two tickets to wait on later. The one subtlety is that the send and the receive are queued together, in a single call. If every GPU in a ring first sent and only then received, each send would wait for a receiver that is itself busy sending, all the way round, and the ring could lock up for ever. This is the deadlock that @sec-collectives met in its hand-built ring. With that helper, ring attention on one GPU is a short loop.
 
 ::: {#fig-c08-loop .column-page-right}
 {{< include _generated/panel_c08_loop.html >}}
@@ -200,7 +200,7 @@ Time to fold in one block and time to pass one block to a neighbour, for growing
 
 The two curves part company as predicted. From the smallest block to the largest the block grows {{< var c08.overlap.block_growth >}} times, the computation about {{< var c08.overlap.compute_growth >}} times, and the transfer only {{< var c08.overlap.transfer_growth >}} times. The computation grows by less than the square of the block would suggest, because the smallest blocks are too small to keep a GPU fully busy.
 
-That the transfer grows by even *less* than the block is the surprise. The smallest block is {{< var c08.overlap.small.sent_mb >}} MB. At the bandwidth measured in @sec-cluster it should cross a link in about {{< var c08.overlap.small.by_bandwidth >}} ms. It takes {{< var c08.overlap.small.transfer >}} ms. A small transfer is almost all fixed cost: setting the exchange up, starting it and confirming that it finished take a few tenths of a millisecond however little is sent.
+That the transfer grows by even *less* than the block is the surprise. The smallest block is {{< var c08.overlap.small.sent_mb >}} MB. At the bandwidth measured in @sec-cluster it should cross a link in about {{< var c08.overlap.small.by_bandwidth >}} ms. It takes {{< var c08.overlap.small.transfer >}} ms. A small transfer is almost all fixed cost: setting the exchange up, starting it and confirming that it finished take a few tenths of a millisecond however little is sent. This is the latency of @sec-collectives-steps.
 
 The overlap works where it matters. With the largest block, computing alone takes {{< var c08.overlap.large.compute >}} ms and computing while a block is passed on takes {{< var c08.overlap.large.together >}} ms: the transfer has all but disappeared behind the computation. With the smallest block the picture is less comfortable. The transfer is already {{< var c08.overlap.small.share_percent >}}% as long as the computation, and most of it is fixed cost that a computation of about a millisecond has little room to hide. So ring attention wants large blocks: a long sequence shared among not too many GPUs.
 
@@ -208,7 +208,7 @@ The overlap works where it matters. With the largest block, computing alone take
 
 There is a second well-known way to give attention what it needs, often called Ulysses, and it starts from a different observation. Attention heads never talk to each other. Head 3 uses only the queries, keys and values of head 3. So a GPU that held *every token* of a few heads could run ordinary attention on those heads with nothing missing.
 
-That suggests a swap. Before attention, each GPU holds all the heads of its own tokens. Re-deal the data so that each GPU holds all the tokens of its own share of the heads, attend, and deal it back. The collective that does this is the **all-to-all**, introduced in the chapter on collectives: every GPU sends a different piece to every other GPU in one exchange.
+That suggests a swap. Before attention, each GPU holds all the heads of its own tokens. Re-deal the data so that each GPU holds all the tokens of its own share of the heads, attend, and deal it back. The collective that does this is the **all-to-all**, introduced in @sec-collectives: every GPU sends a different piece to every other GPU in one exchange.
 
 ::: {#fig-c08-swap}
 {{< include _generated/fig_c08_swap.html >}}

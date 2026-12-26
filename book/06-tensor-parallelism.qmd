@@ -6,9 +6,9 @@ Some layers are too large for one GPU even after everything that can be stored e
 
 ## When the layer itself is the problem
 
-@sec-memory counted what training holds in memory: weights, gradients, optimizer state and activations. The first three cost 16 bytes for every parameter, and the natural first move against them is to spread that state over the GPUs, so that each one stores only its share. Sharding the state does exactly that, and it works for as long as one thing remains true: each GPU can still run a whole layer by itself.
+@sec-memory counted what training holds in memory: weights, gradients, optimizer state and activations. The first three cost 16 bytes for every parameter, and the natural first move against them is to spread that state over the GPUs, so that each one stores only its share. Sharding the state, as @sec-zero does, achieves exactly that, and it works for as long as one thing remains true: each GPU can still run a whole layer by itself.
 
-Look at what that requires. A GPU cannot multiply by a matrix it holds a quarter of, so just before a layer runs the GPUs perform an **all-gather**, a collective in which every GPU contributes its piece and every GPU ends up with all the pieces. For a moment each of them holds the layer's complete weights, and each pushes its own sequences through that complete layer. Sharding changes where the state rests. It does not change the size of the job that one GPU does.
+Look at what that requires. A GPU cannot multiply by a matrix it holds a quarter of, so just before a layer runs the GPUs perform an **all-gather**, the collective from @sec-collectives in which every GPU contributes its piece and every GPU ends up with all the pieces. For a moment each of them holds the layer's complete weights, and each pushes its own sequences through that complete layer. Sharding changes where the state rests. It does not change the size of the job that one GPU does.
 
 That leaves a smallest unit of work that no amount of sharding can shrink: **one sequence through one whole layer**. Three things about that unit can be too large.
 
@@ -68,7 +68,7 @@ GPU 0 computes {{< var c06.t.y0 >}} and GPU 1 computes {{< var c06.t.y1 >}}. Nei
 
 $$a * \begin{bmatrix} W^{(0)} \\ W^{(1)} \end{bmatrix} = a^{(0)} * W^{(0)} + a^{(1)} * W^{(1)}$$
 
-Adding up one tensor from every GPU, and giving every GPU the total, is the collective called **all-reduce**. So a **row cut** is the mirror image of a column cut.
+Adding up one tensor from every GPU, and giving every GPU the total, is the collective that @sec-collectives called **all-reduce**. So a **row cut** is the mirror image of a column cut.
 
 - Each GPU needs only a **slice of the input**.
 - Each GPU produces a **full-width term** of the output.
@@ -167,7 +167,7 @@ The differences are not zero, and should not be expected to be. The largest disa
 
 ## What one GPU holds
 
-What does the cut buy? The third script trains the model from @sec-memory, {{< var model.billions >}} billion parameters with a batch of {{< var c06.batch >}} sequences of {{< var c06.tokens >}} tokens, cut across however many GPUs it is launched on. Every GPU receives the whole batch. This is the reverse of giving every GPU the whole model and a different part of the data: here the data is shared and the model is divided.
+What does the cut buy? The third script trains the model from @sec-memory, {{< var model.billions >}} billion parameters with a batch of {{< var c06.batch >}} sequences of {{< var c06.tokens >}} tokens, cut across however many GPUs it is launched on. Every GPU receives the whole batch. This is the reverse of the data parallelism of @sec-data, which gives every GPU the whole model and a different part of the data: here the data is shared and the model is divided.
 
 Launched on one GPU, nothing is cut, and the script is simply a training run:
 
@@ -196,7 +196,7 @@ Peak memory on one GPU, measured on the {{< var a100.name >}} with 32-bit number
 
 **The peak divides less well.** It falls by a factor of {{< var c06.g8.peak_cut >}} on eight GPUs. The reason is visible in @fig-c06-block. Only the tensors *inside* a split region are sliced. Everything between regions is whole on every GPU: the stream of tokens that runs from block to block, the output of each normalisation, the result of each all-reduce, and at the very end the scores over the whole vocabulary. All of these are kept for the backward pass, and none gets smaller when GPUs are added. On eight GPUs the peak stands {{< var c06.g8.rest >}} GB above the floor.
 
-So tensor parallelism divides the matrices, their gradients, their optimizer state and the *inner* activations by [G]{.dG}, and leaves the activations between regions whole. Those can be cut too, by dividing the tokens among the GPUs wherever the features are not divided. That refinement is sequence parallelism, which has a chapter of its own.
+So tensor parallelism divides the matrices, their gradients, their optimizer state and the *inner* activations by [G]{.dG}, and leaves the activations between regions whole. Those can be cut too, by dividing the tokens among the GPUs wherever the features are not divided. That refinement is the sequence parallelism of @sec-sequence.
 
 ## The two ends of the model
 
@@ -214,7 +214,7 @@ Each of those all-reduces carries one number for each token, [B]{.dB} * [S]{.dS}
 
 ## What a step costs
 
-The same runs timed every step, with 32-bit numbers and again with 16-bit mixed precision, the setting from @sec-cluster in which multiplications run on the fast part of the chip.
+The same runs timed every step, with 32-bit numbers and again with 16-bit mixed precision, the setting of @sec-memory, in which multiplications run on the fast part of the chip that @sec-cluster measured.
 
 | GPUs | Step, 32-bit | Faster than one GPU | Step, 16-bit | Faster than one GPU |
 |---:|---:|---:|---:|---:|
@@ -267,9 +267,9 @@ The size of a tensor divided by the time one all-reduce of it takes, for two and
 
 No line of that output reaches {{< var a100.gpu_to_gpu >}} GB per second, and there are two separate reasons.
 
-**An all-reduce is more than one copy.** Every GPU has to contribute its tensor and receive the total. Done well, with partial sums passed round a ring, each GPU sends and receives about 2 * ([G]{.dG} - 1) / [G]{.dG} times the size of the tensor: once for two GPUs, {{< var c06.cost8.factor >}} times for eight. Dividing the link speed by that factor gives the best that can be hoped for, about {{< var c06.cost2.best_rate >}} GB of tensor per second on two GPUs and {{< var c06.cost8.best_rate >}} on eight. The largest tensor in the measurement manages {{< var c06.cost2.big_rate >}} and {{< var c06.cost8.big_rate >}}.
+**An all-reduce is more than one copy.** Every GPU has to contribute its tensor and receive the total. Done well, with partial sums passed round a ring as in @sec-collectives, each GPU sends and receives about 2 * ([G]{.dG} - 1) / [G]{.dG} times the size of the tensor: once for two GPUs, {{< var c06.cost8.factor >}} times for eight. Dividing the link speed by that factor gives the best that can be hoped for, about {{< var c06.cost2.best_rate >}} GB of tensor per second on two GPUs and {{< var c06.cost8.best_rate >}} on eight. The largest tensor in the measurement manages {{< var c06.cost2.big_rate >}} and {{< var c06.cost8.big_rate >}}.
 
-**Small tensors pay a fixed cost.** Each call has to be set up and coordinated among the GPUs before a byte moves, and for a small tensor that is most of the time. The 1 MB tensor is done in {{< var c06.cost8.small_ms >}} ms, which sounds quick and is a rate of only {{< var c06.cost8.small_rate >}} GB per second. This chapter's activation, at {{< var c06.act_mb >}} MB, sits in the awkward middle: one all-reduce of it on eight GPUs takes {{< var c06.cost8.act_ms >}} ms, a rate of {{< var c06.cost8.act_rate >}} GB per second, {{< var c06.cost8.act_vs_copy >}} times below a plain copy.
+**Small tensors pay a fixed cost.** Each call has to be set up and coordinated among the GPUs before a byte moves, and for a small tensor that is most of the time. This is the latency of @sec-collectives-steps. The 1 MB tensor is done in {{< var c06.cost8.small_ms >}} ms, which sounds quick and is a rate of only {{< var c06.cost8.small_rate >}} GB per second. This chapter's activation, at {{< var c06.act_mb >}} MB, sits in the awkward middle: one all-reduce of it on eight GPUs takes {{< var c06.cost8.act_ms >}} ms, a rate of {{< var c06.cost8.act_rate >}} GB per second, {{< var c06.cost8.act_vs_copy >}} times below a plain copy.
 
 So the communication of tensor parallelism arrives as many medium-sized all-reduces, each needed at once, and such traffic is served well below what the links carry in bulk.
 
@@ -279,9 +279,9 @@ Everything in this chapter was measured over NVLink, the fastest connection a GP
 
 @sec-cluster found the path through the host to be about {{< var c06.host_ratio >}} times slower than a direct link. If the all-reduces slowed in the same proportion, the {{< var c06.g8.ar_ms16 >}} ms would become roughly {{< var c06.g8.host_ms16 >}} ms, {{< var c06.g8.host_times_step16 >}} times as long as the entire step takes now. Between separate machines it is usually worse: a network link of 100 gigabits per second carries 12.5 GB per second at best, about {{< var c06.eth_ratio >}} times less than NVLink here. These are estimates by proportion, not measurements, but they need not be precise. The GPUs would spend nearly all their time waiting for each other.
 
-Other methods survive slow links because they talk rarely, perhaps once in a step, and can often compute while the data travels. Tensor parallelism talks {{< var c06.calls_per_layer >}} times in every layer and waits each time. So it is used where the links are fastest: among the GPUs of a single machine. That also sets its limit. The degree of splitting is at most the number of GPUs in one machine, usually 8, and it must divide the number of attention heads.
+Other methods survive slow links because they talk rarely, perhaps once in a step, and can often compute while the data travels. @sec-many-machines works out the bill for each of them. Tensor parallelism talks {{< var c06.calls_per_layer >}} times in every layer and waits each time. So it is used where the links are fastest: among the GPUs of a single machine. That also sets its limit. The degree of splitting is at most the number of GPUs in one machine, usually 8, and it must divide the number of attention heads.
 
-None of this makes tensor parallelism a niche tool. It shrinks the one thing other methods cannot, the job of a single GPU on a single sequence. Large training runs use it inside each machine and connect the machines with methods that talk less.
+None of this makes tensor parallelism a niche tool. It shrinks the one thing other methods cannot, the job of a single GPU on a single sequence. Large training runs use it inside each machine and connect the machines with methods that talk less, in the combinations of @sec-hybrid.
 
 ## Check yourself
 
