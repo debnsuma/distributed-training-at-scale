@@ -30,6 +30,7 @@ book:
     - 12-combining-parallelism.qmd
     - 13-checkpoints-and-failures.qmd
     - 14-scaling-efficiency.qmd
+    - 15-feeding-the-gpus.qmd
 
 format:
   html:

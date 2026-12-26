@@ -1,0 +1,296 @@
+# Feeding the GPUs {#sec-data-loading}
+
+::: lede
+Every method in this book makes the GPUs faster or lets them hold more. None of that helps if the batches do not arrive in time. This chapter follows a batch from a file on disk to the model, makes sure that no two GPUs are handed the same samples, and measures how many tokens per second the host can deliver against how many the model can consume.
+:::
+
+## The part of training that is not on the GPU
+
+A training step, as @sec-memory described it, begins with the words "the batch travels through the model". That sentence hides a small factory. Before the forward pass can start, somebody has to decide which samples go into the batch, find them on disk, turn them into token numbers, stack them into a tensor, and carry that tensor across to the GPU. All of that happens on the **host**, the processor and main memory that @sec-cluster introduced.
+
+It helps to think of a kitchen and a dining room. The GPUs are the diners, and much of this book is about teaching them to eat faster. The host is the kitchen. If the kitchen can plate ten dishes a minute and the diners can eat forty, the restaurant serves ten. Training works the same way. There are two rates:
+
+- the **supply**: tokens per second the host can prepare and hand over, and
+- the **demand**: tokens per second the model can consume once the batch is on the GPU.
+
+Training runs at the smaller of the two. A job where the supply is the smaller one is called **data-bound**, and it is an annoying kind of slow job, because everything looks healthy. Nothing crashes. The loss goes down. The GPUs are simply idle for part of every step.
+
+With several GPUs there is a second problem, about correctness instead of speed. In data parallelism every GPU holds a copy of the model and works on its own slice of the data. Each GPU is driven by its own process, called a **rank**: rank 0 drives GPU 0, rank 3 drives GPU 3. Every rank reads the dataset by itself, and nothing in that arrangement stops two ranks from reading the same samples. If they do, eight GPUs are not learning from eight times the data. They are partly repeating each other.
+
+::: {#fig-c15-stages}
+{{< include _generated/fig_c15_stages.html >}}
+
+The road every batch travels, and the question this chapter asks at each stop. The marigold bar is the part done by the host, which sets the supply.
+:::
+
+## Who reads which sample
+
+Start with the correctness problem, because a fast pipeline that feeds the wrong data is worse than a slow one.
+
+A dataset here is a numbered list of **samples**, each one a sequence of tokens. One pass over the whole list is called an **epoch**. Two things are wanted from every epoch. Each sample should be seen once, so that no part of the data counts double and none is ignored. And the order should be random and different every epoch, because a model shown the same samples in the same order can start to learn the order.
+
+On one GPU that is a one-line job: shuffle the list, read it front to back. With [G]{.dG} ranks the list has to be divided, and the division should work without the ranks talking to each other on every batch.
+
+The trick is the one a card dealer uses. Shuffle one deck, then deal it round the table: the first card to the first player, the second to the second, and so on. Nobody gets the same card as anyone else. The only requirement is that there is *one* deck, and for ranks that cannot see each other that means every rank performs the same shuffle by itself. A shuffle on a computer is decided completely by a number called a **seed**: the same seed gives the same order, every time, on every machine. So if all the ranks agree on the seed, all of them hold the same order without exchanging a byte, and each takes every [G]{.dG}-th sample of it, starting at its own rank number.
+
+Press Play to watch it with 16 samples and 4 ranks. Look at the top row in the last three frames: it records how often each sample has been read.
+
+::: {#fig-c15-deal}
+{{< include _generated/anim_c15_deal.html >}}
+
+Sixteen samples dealt to four ranks over two epochs, and then dealt wrongly. The orders are the ones the code below produces.
+:::
+
+Two details in the animation matter.
+
+**The seed changes with the epoch.** In epoch 0 rank 0 reads samples {{< var c15.shard.tiny_r0_e0 >}}. In epoch 1 it reads {{< var c15.shard.tiny_r0_e1 >}}. The seed of the shuffle is a base seed plus the epoch number, so every epoch has a new order, every rank still agrees on it, and nobody owns a fixed part of the data.
+
+**The last frame is the classic mistake.** If each rank shuffles with a seed of its own, there are four different decks, and taking "every fourth card" from four different decks is just four random draws. In the picture, {{< var c15.shard.tiny_twice >}} of the 16 samples are read more than once and {{< var c15.shard.tiny_never >}} are never read. No error is raised, and the job trains.
+
+The whole recipe is four lines. Here `n` is the number of samples:
+
+{{< include _generated/code_c15_shard.html >}}
+
+The third line handles a dataset that does not divide evenly. The ranks meet in an all-reduce on every step, so they must all take the same number of steps: a rank that ran out of data early would leave the others waiting for ever. The usual cure is to top the deck up with a few samples from its own front until it divides evenly, so that a handful of samples are read twice in that epoch. The other cure is to drop the leftovers.
+
+PyTorch ships this recipe as a class called `DistributedSampler`, and the tests of this chapter check that `shard` returns exactly the list that class returns. It is written out here because the library version hides the one thing that goes wrong in practice: the sampler does not know the epoch unless the training loop tells it, by calling `set_epoch` at the start of every epoch. Forget that call and the "plus the epoch number" in the seed is always plus zero.
+
+### Checking the deal on eight GPUs
+
+A claim such as "every sample is read exactly once" should be checked on the ranks. The next script starts {{< var c15.gpus >}} processes. Each works out its own share with `shard`, reads it through a real loader in batches, and sends the list of what it read to rank 0, which counts how many of the {{< var c15.shard.samples >}} samples were read once, more than once, or never. It does this for three recipes:
+
+{{< include _generated/code_c15_recipes.html >}}
+
+{{< include _generated/out_c15_shards.html >}}
+
+Read the three blocks in turn.
+
+**Shared seed, epoch passed on.** {{< var c15.shard.right.once >}} samples were read once, {{< var c15.shard.right.more >}} were read more than once and {{< var c15.shard.right.never >}} were never read. That is the proof that the shares are disjoint and complete: if any two ranks had overlapped, the middle number would not be zero. Each rank reads {{< var c15.shard.per_rank >}} samples in an epoch, and about {{< var c15.shard.right.repeats_pct >}}% of rank 0's samples from epoch 0 came back to it in epoch 1, which is what a fresh random deal to {{< var c15.gpus >}} players should give. After {{< var c15.shard.epochs >}} epochs rank 0 had met {{< var c15.shard.right.total >}} different samples.
+
+**Every rank its own seed.** This is the last frame of the animation at full size. {{< var c15.shard.own.never >}} samples, {{< var c15.shard.own.never_pct >}}% of the dataset, were not read by anyone in the epoch, and {{< var c15.shard.own.more >}} were read by more than one rank. There is a neat piece of arithmetic behind the number. Each rank reads one sample in [G]{.dG}, picked independently of the others, so the chance that a given sample is missed by all [G]{.dG} of them is
+
+$$\left(1 - \frac{1}{\dG}\right)^{\dG}$$
+
+which for 8 ranks is about 34%, and tends to 37% as [G]{.dG} grows. A job with this bug pays for a full epoch of compute and learns from two thirds of the data, with part of that two thirds counted double.
+
+**Epoch never passed on.** Epoch 0 on its own is perfect. The damage shows in the second line: rank 0 met {{< var c15.shard.stuck.total >}} different samples in {{< var c15.shard.epochs >}} epochs, exactly one share, and {{< var c15.shard.stuck.repeats_pct >}}% of its epoch 0 came back in epoch 1. Every rank reads the same eighth of the data, in the same order, for the whole run. The shuffle has been switched off without anyone asking for that.
+
+The last line of the output is the uneven case: with {{< var c15.shard.uneven.samples >}} samples every rank still reads {{< var c15.shard.uneven.per_rank >}}, and {{< var c15.shard.uneven.twice >}} samples are read twice to make that possible.
+
+One related trap is explained here but not measured. With a *streaming* dataset, where each worker process of a loader reads a file from start to end, every worker reads the whole stream unless it is told to take only its own part. The cure is the same idea applied twice: deal by rank, then deal by worker.
+
+## Tokenise once, not on every step
+
+Now the speed side. The first stop on the road is the file.
+
+Text is not what a model reads. A **tokeniser** cuts text into pieces from a fixed vocabulary and replaces each piece by its number. The tokeniser in this chapter is the plainest one that does real work for every token: at each position it takes the longest piece of the vocabulary that matches.
+
+{{< include _generated/code_c15_tokenise.html >}}
+
+Nothing is downloaded for this chapter. The first script writes its own text, {{< var c15.data.sequences >}} sequences of made-up words, and a vocabulary of {{< var c15.data.vocab >}} pieces built from those words. The words mean nothing, and that does not matter: the cost of loading depends on how many characters are cut into how many tokens, not on what they say.
+
+There are two moments at which the cutting can be done. It can be done **in the loop**: store text, and tokenise each sample when a batch asks for it. Or it can be done **once, before training**: tokenise the whole dataset, write the numbers to a file, and read numbers from then on. The script does the second and times it.
+
+{{< include _generated/out_c15_make.html >}}
+
+On one processor core, in plain Python, the tokeniser manages about {{< var c15.data.tokenise >}} million tokens per second. Keep that number in mind: it is the supply of the simplest possible pipeline. A tokeniser written in a compiled language is faster, and a pipeline that also decodes images or audio is far slower, so the exact figure belongs to this script. The shape of what follows does not.
+
+The token file is the single most effective idea in the chapter. It holds nothing but the numbers: 2 bytes for each token, row after row, {{< var c15.data.tokens_mb >}} MB against {{< var c15.data.text_mb >}} MB of text. There is no header and no structure to decode. Sample number 17 is simply the bytes from position 17 * [S]{.dS} * 2 onward, where [S]{.dS} is the length of a sequence.
+
+A file like that can be **memory-mapped**. Mapping is a promise from the operating system: "treat this file as an array in memory, and I will fetch the parts you touch when you touch them". Opening the map took {{< var c15.data.open_ms >}} ms, because nothing is read at that moment. Two properties make this ideal for training with many ranks. A dataset much larger than memory can be used, since only the touched parts are loaded. And all the ranks on one machine, and all their workers, map the *same* file, so the system keeps one copy of it in memory for all of them.
+
+{{< include _generated/code_c15_tokens.html >}}
+
+Reading every row back from the map ran at {{< var c15.data.read >}} million tokens per second, about {{< var c15.data.read_gain >}} times the speed of producing them. For comparison, here is the slow source, which holds the text and does the work every time:
+
+{{< include _generated/code_c15_text.html >}}
+
+Both classes return the same tokens for sample `i`, and the tests check that. They differ only in when the work was done.
+
+## Workers: more hands in the kitchen
+
+Suppose the data cannot be prepared in advance. This is common: images are cropped and flipped differently every time they are shown, and text pipelines pick random windows out of long documents. Then the work has to happen in the loop, and the only way to make it faster is to do it on several processor cores at once.
+
+PyTorch's `DataLoader` does that with **worker processes**. With zero workers, the training process itself prepares each batch, and while it does so the GPU has nothing to do. With `num_workers=4`, four extra processes each prepare batches on their own core and send them to the training process, which only has to pick finished batches off a queue. The workers keep a few batches ready in advance, so in the good case one is already waiting whenever the loop asks.
+
+The third script measures supply by itself, with no model and no GPU: how many tokens per second come out of a loader in batches of {{< var c15.batch >}} sequences of {{< var c15.tokens >}} tokens.
+
+{{< include _generated/code_c15_rate.html >}}
+
+{{< include _generated/out_c15_supply.html >}}
+
+::: {#fig-c15-supply}
+{{< include _generated/fig_c15_supply.html >}}
+
+Supply from one loader that tokenises text, on the {{< var a100.name >}}, which has {{< var c15.cores >}} processor cores. The memory-mapped token file is not drawn: at {{< var c15.supply.file >}} million tokens per second it would sit far above the top of this chart.
+:::
+
+Three things in this output are worth slowing down for.
+
+**One worker is not faster than none.** With one worker the loader delivers {{< var c15.supply.one_worker_pct >}}% of what it delivers with zero. The same single core is doing the same tokenising, and now every finished batch must also be packed up and passed between two processes. A worker has to buy back its own overhead before it helps.
+
+**More workers help, but not in proportion.** Four workers deliver {{< var c15.supply.w4 >}} million tokens per second and sixteen deliver {{< var c15.supply.w16 >}} million, which is {{< var c15.supply.w16_gain >}} times the supply of no workers, not sixteen times. Every batch still funnels through the one training process, and that part does not get faster.
+
+**The token file beats every one of them.** Read with no workers, the memory-mapped file delivers {{< var c15.supply.file >}} million tokens per second, {{< var c15.supply.file_gain >}} times the tokeniser with no workers. And adding workers to the token file makes it *slower*: with 4 workers it delivers {{< var c15.supply.file_w4_pct >}}% of what it does with none. When a sample costs almost nothing to produce, passing batches between processes is all that is left, and workers only add to it. Workers buy back computation that must stay in the loop. Moving the computation out of the loop is cheaper than any number of them.
+
+## The last hop: host memory to the GPU
+
+The batch is now a tensor in host memory, with one more trip to make. @sec-cluster measured this link on the {{< var a100.name >}}: about {{< var a100.host_to_gpu >}} GB per second from the host to a GPU, a tenth of what the GPUs manage between themselves. That measurement used **pinned** memory, and the reason matters here.
+
+Ordinary memory is *pageable*: the operating system is free to move it around. A GPU cannot read from memory that might move while it is reading. So when a tensor in ordinary memory is sent to a GPU, the driver first copies it into a pinned staging area and sends it from there: two copies for the price of one. A tensor already in pinned memory skips the first copy. A loader created with `pin_memory=True` arranges that for every batch, in a helper thread.
+
+Pinned memory unlocks a second thing. A copy from pinned memory can be started **without waiting** for it to finish, by passing `non_blocking=True`. The call returns at once and the copy proceeds in the background. PyTorch makes sure that any GPU work that uses the tensor waits for it to arrive, so the only effect is that the processor is not held up.
+
+The fourth script times a copy three ways. It records two moments for each: when the call returned, and when the data had really arrived.
+
+{{< include _generated/code_c15_timed.html >}}
+
+It does so for two payloads. One is a batch from this chapter, {{< var c15.batch >}} sequences of {{< var c15.tokens >}} tokens. The other is 256 MB of bytes, about the size of a batch of a few hundred images.
+
+{{< include _generated/out_c15_copy.html >}}
+
+::: {#fig-c15-copy}
+{{< include _generated/fig_c15_copy.html >}}
+
+A 256 MB copy from the host to a GPU of the {{< var a100.name >}}, from ordinary and from pinned memory, beside the rate measured in the first chapter.
+:::
+
+Take the large payload first. From ordinary memory it moves at {{< var c15.copy.big_ordinary >}} GB per second, and from pinned memory at {{< var c15.copy.big_pinned >}}, which is {{< var c15.copy.big_gain >}} times the rate and agrees with the {{< var c15.copy.chapter1 >}} GB per second of @sec-cluster. In the third line the call returned after {{< var c15.copy.big_return_ms >}} ms while the data needed {{< var c15.copy.big_pinned_ms >}} ms to arrive: the difference is time the training process gets back. Pinning itself is not free. Pinning the 256 MB took {{< var c15.copy.big_pin_ms >}} ms, which is why the loader does it in a helper thread.
+
+Now the batch of tokens, and the surprise. It is {{< var c15.copy.tok_kb >}} KB. From ordinary memory it reaches the GPU in about {{< var c15.copy.tok_ordinary_us >}} microseconds, and from pinned memory in about {{< var c15.copy.tok_pinned_us >}}. One step of the small model used below takes {{< var c15.g1.ready_step >}} ms on one GPU, so even the slower copy is {{< var c15.copy.tok_share_pct >}}% of a step. Advice about input pipelines nearly always begins with "use pinned memory and non-blocking copies". For batches of hundreds of megabytes that advice is worth the difference measured above. For a language model it is worth almost nothing, because tokens are the most compact input any model has. The low rates in GB per second for the token batch have the same cause: a copy this small is all fixed cost.
+
+### Which socket holds the memory
+
+A server of this size has two processors, each in its own **socket** with its own bank of memory, and each GPU is wired to one of them: on the {{< var a100.name >}}, GPUs 0 to 3 to the first socket and GPUs 4 to 7 to the second. Memory on the *other* socket is still reachable, but the data has to cross between the processors on the way. This layout is called NUMA, and the usual advice is to keep each rank's processes and memory on the socket its GPU is attached to.
+
+The last part of the output tests that. The script confines itself to the cores of one socket, creates a pinned buffer there, and copies it to GPU 0 and to GPU 7. From the first socket the copy runs at {{< var c15.copy.node0.near >}} GB per second to GPU 0 and {{< var c15.copy.node0.far >}} to GPU 7; from the second, {{< var c15.copy.node1.near >}} and {{< var c15.copy.node1.far >}}. The four differ by {{< var c15.copy.numa_spread >}}% at most. On this machine, for this copy, the socket the memory sits on does not set the speed. The measurement is narrow: it says nothing about how fast workers on the far socket can *prepare* data, and other machines are wired differently.
+
+On the {{< var spark.name >}} the same script finds a single socket, and its copies tell a different story, because the GPU and the processor share one pool of memory:
+
+{{< include _generated/out_c15_copy_spark.html >}}
+
+## Supply against demand
+
+Everything so far measured one stage alone. The last script puts the road together and trains.
+
+The loop is data parallelism as the chapter on it built it: every rank computes a gradient from its own batch, the gradients are averaged with an all-reduce, and every rank applies the same update. What is new is where the batch comes from, and the clock readings that split every step into three parts: waiting for the batch, computing, and the all-reduce.
+
+::: {#fig-c15-loop .column-page-right}
+{{< include _generated/panel_c15_loop.html >}}
+
+One step of the training loop. The time between `t0` and `t1` is spent waiting for data, and the time between `t2` and `t3` in the all-reduce. The rest is computing.
+:::
+
+Block 1 is the whole input pipeline as the training loop sees it: one call that returns when a batch is ready. If the loader has a batch waiting, the call returns immediately. If not, the loop stands still, and so does the GPU. The time spent in that call is the **waiting time**.
+
+The loader is the shard from the start of the chapter attached to one of the two sources:
+
+{{< include _generated/code_c15_loader.html >}}
+
+`endless` is `shard` called for epoch 0, then epoch 1, and so on without a pause, so the epoch number can never be forgotten:
+
+{{< include _generated/code_c15_endless.html >}}
+
+The model is a small transformer of {{< var c15.large.small_millions >}} million parameters. It is small on purpose: a small model consumes tokens very quickly, which makes its demand hard to meet, and that is where the input pipeline shows.
+
+The loop is fed in several ways. First with a single batch that already sits on the GPU and is handed over again and again: there is no input work at all, so this run measures pure demand. Then from the token file, with and without pinning. Then from text, tokenised in the loop by 0 to 16 workers for each rank. Here it is on one GPU.
+
+{{< include _generated/out_c15_feed_g1.html >}}
+
+The first line is the demand: one GPU consumes {{< var c15.g1.ready >}} million tokens per second of this model, one step every {{< var c15.g1.ready_step >}} ms. The second line is the token file with no workers. It reaches {{< var c15.g1.file >}} million, with {{< var c15.g1.file_wait_ms >}} ms of waiting in each step: stacking {{< var c15.batch >}} rows into a batch takes the training process a little time even when the rows cost nothing. The third line switched pinning off and reached {{< var c15.g1.unpinned >}} million. Across the four GPU counts in this chapter the run without pinning is sometimes ahead and sometimes behind, never by more than {{< var c15.pin_gap_max >}}%, which is the noise of the measurement. For token batches pinned memory makes no difference that can be seen, as the copy measurement predicted.
+
+Then the text source. With no workers the loop waits {{< var c15.g1.w0.wait_ms >}} ms in every step, {{< var c15.g1.w0.wait >}}% of it, and runs at {{< var c15.g1.w0.rate >}} million tokens per second, {{< var c15.g1.w0.pct >}}% of what the GPU could do. This is a data-bound job, and notice the "computes" column: it is nearly the same in every line. The GPU is not slower. It is idle. Workers bring the waiting down, and with {{< var c15.g1.best >}} workers the loop reaches {{< var c15.g1.best_rate >}} million tokens per second.
+
+Now all {{< var c15.gpus >}} GPUs. Every rank runs its own loader with its own workers, so the number of workers in each line is multiplied by {{< var c15.gpus >}}.
+
+{{< include _generated/out_c15_feed_g8.html >}}
+
+::: {#fig-c15-feed}
+{{< include _generated/fig_c15_feed.html >}}
+
+Throughput of the small model on {{< var c15.gpus >}} GPUs when text is tokenised in the loop, against the number of workers for each rank. The dashed lines are the demand, and the token file read with no workers.
+:::
+
+With no workers, {{< var c15.g8.w0.wait >}}% of every step is waiting for the batch, and eight A100s deliver {{< var c15.g8.w0.rate >}} million tokens per second where they could deliver {{< var c15.g8.ready >}} million. Workers close most of the gap. With 4 workers for each rank the job reaches {{< var c15.g8.w4.rate >}} million tokens per second, which is {{< var c15.g8.w4.file_pct >}}% of what the token file reaches with no workers at all, and the best of all the settings, {{< var c15.g8.best >}} workers, reaches {{< var c15.g8.best_rate >}} million. The token file itself lands within {{< var c15.file_gap_max >}}% of the demand at every GPU count, sometimes a little above it, which again is the noise of a step this short.
+
+### Waiting that hides in the all-reduce
+
+Look again at the first rows of the text source, and this time at the all-reduce column. When the batch was already on the GPU the all-reduce took {{< var c15.g8.ready_sync >}} ms. With no workers it took {{< var c15.g8.w0.sync_ms >}} ms, with 1 worker for each rank {{< var c15.g8.w1.sync_ms >}} ms, and with 2 workers {{< var c15.g8.w2.sync_ms >}} ms. The gradients did not get bigger and the links did not get slower. So where did the time go?
+
+An all-reduce needs every rank to arrive. Batches do not become ready at the same moment on every rank, and with workers they arrive in bursts: at a given step one rank finds a batch waiting in its queue and another finds its queue empty. The lucky rank records almost no waiting, runs its forward and backward pass, enters the all-reduce, and stands there until the unlucky rank has caught up. Its GPU is idle for exactly as long as the other rank's loader was late, but the idle time is booked under communication.
+
+::: {#fig-c15-wait}
+{{< include _generated/fig_c15_wait.html >}}
+
+The runs on {{< var c15.gpus >}} GPUs as one bar each, drawn to scale. Marigold is waiting for the batch, the lighter tint is the all-reduce, and white is computing. The three numbers after each total are those parts in that order.
+:::
+
+@fig-c15-wait is the picture to remember from this chapter. The white part of every bar, the computing, hardly changes from row to row. What changes is the coloured part in front of it, and in the rows with few workers a good share of that colour is the lighter tint. Going from no workers to 1 cut the waiting from {{< var c15.g8.w0.wait_ms >}} to {{< var c15.g8.w1.wait_ms >}} ms and the step went only from {{< var c15.g8.w0.total_ms >}} ms to {{< var c15.g8.w1.total_ms >}}, because the all-reduce grew at the same time. Counted together, the waiting and the growth of the all-reduce take {{< var c15.g8.w1.stalled >}}% of the step with 1 worker, where the waiting column alone says {{< var c15.g8.w1.wait >}}%.
+
+This is the multi-GPU twist on a data-bound job. On one GPU, starvation shows up where it happens. On several, one starved rank stalls all the others, and the stall appears in the wrong column.
+
+**The processor is a shared budget.** The machine has {{< var c15.cores >}} cores for {{< var c15.gpus >}} GPUs, {{< var c15.cores_per_gpu >}} for each. A rank needs a core for itself, and the rest of its share is all it can usefully give to workers. Here 4 workers for each rank gave {{< var c15.g8.w4.rate >}} million tokens per second, 8 gave {{< var c15.g8.w8.rate >}} million and 16, which is {{< var c15.scale.w16_processes >}} processes on {{< var c15.cores >}} cores, gave {{< var c15.g8.w16.rate >}} million: once the waiting is gone, more workers buy nothing. A setting copied from a single-GPU experiment is multiplied by the number of ranks on a full node, which is why the ratio of processor cores to GPUs is worth knowing about any machine before it is rented.
+
+::: {#fig-c15-scaling}
+{{< include _generated/fig_c15_scaling.html >}}
+
+Throughput against the number of GPUs for the token file and for text tokenised in the training process itself.
+:::
+
+@fig-c15-scaling shows the two extremes as GPUs are added. Both lines rise, because every rank brings its own loader: going from 1 to {{< var c15.gpus >}} GPUs multiplied the throughput of the token file by {{< var c15.scale.file >}} and of the text loader without workers by {{< var c15.scale.text0 >}}. A slow loader does not stop a job from scaling. It scales, at a fraction of what was paid for, which is why this problem can go unnoticed for so long.
+
+### A large model changes the answer
+
+The second half of each output repeats the experiment with a model of {{< var c15.large.millions >}} million parameters, fed in three ways.
+
+::: {#fig-c15-large}
+{{< include _generated/fig_c15_large.html >}}
+
+The large model on {{< var c15.gpus >}} GPUs. The naive loader, text tokenised in the training process with no workers, is the bar on the right.
+:::
+
+One step of this model takes {{< var c15.large.step_ms >}} ms on {{< var c15.gpus >}} GPUs, and tokenising a batch in the training process holds it up for about {{< var c15.large.wait_ms >}} ms. The very loader that kept the small model waiting for {{< var c15.large.small_wait >}}% of every step costs the large one {{< var c15.large.text0_wait >}}%, and reaches {{< var c15.large.text0_pct >}}% of the demand with no workers at all.
+
+Nothing about the loader changed. The supply is the same as before. The demand fell, because every token now needs far more arithmetic. This is the general rule, and it explains why the input pipeline is discussed so much for image models and so little for large language models: the larger the model, the less it asks of the host for each second of GPU time. The jobs that are data-bound are small models, short sequences, heavy preparation in the loop, slow shared storage, and machines with few cores for each GPU.
+
+## How to tell that a job is data-bound
+
+The measurements suggest a short routine for a job that seems slower than it should be. A tool that shows how busy each GPU is gives a first hint from outside; this chapter did not record that reading and works from inside the loop.
+
+1. **Time the wait.** Put two clock readings round the line that fetches the batch and print the share. A few percent is normal. With several ranks, time the all-reduce as well, and be suspicious of one that takes far longer than the size of the gradients explains: it may be a rank waiting for another rank's data.
+2. **Feed it one batch for ever.** Replace the loader with a single batch that already sits on the GPU and run a few dozen steps. That is the demand. If throughput jumps, the pipeline was the limit, and the size of the jump says how much there is to win. If it does not move, leave the loader alone. This is a test of speed only: the loss it prints means nothing.
+3. **Fix the cheapest thing first.** Move work out of the loop into a file prepared once. Then add workers, up to what the cores allow for each GPU. Pinning and non-blocking copies come last for token data, and early for data with many bytes in each batch.
+
+## What it costs
+
+Every technique here has a price. The token file costs disk space and a preparation run, and it fixes the tokeniser: change the vocabulary and the file must be written again. Workers cost processor cores, which all the ranks of a machine share, and main memory, since every worker is a process of its own. Pinned memory cannot be reclaimed by the operating system while it is pinned. The shared seed costs nothing at all: it is simply the difference between a correct job and an incorrect one.
+
+## Check yourself
+
+Decide on an answer before opening each one.
+
+::: {.callout-note collapse="true" title="Eight ranks cannot talk to each other while loading data. How do they avoid reading the same sample?"}
+They all shuffle the list of sample numbers with the same seed, so they all hold the same order, and rank r takes every eighth entry starting at position r. One shared order dealt round the table gives shares that cannot overlap.
+:::
+
+::: {.callout-note collapse="true" title="A job trains correctly but every rank sees the same samples in the same order in every epoch. What was forgotten?"}
+Telling the sampler which epoch it is. The seed of the shuffle is a base seed plus the epoch number; if the epoch is never passed on, the shuffle is the same each time and every rank keeps its first share for the whole run.
+:::
+
+::: {.callout-note collapse="true" title="Adding one worker to a loader made it slightly slower. Why, and when do workers help?"}
+One worker does the same work on one core as before and adds the cost of passing every batch between two processes. Workers help when there is real computation for each sample and several cores to spread it over. When a sample costs almost nothing, as with a memory-mapped token file, workers only add overhead.
+:::
+
+::: {.callout-note collapse="true" title="Find the flaw: the job scales well from one GPU to eight, so its input pipeline cannot be the bottleneck."}
+Every rank brings its own loader, so a data-bound job also speeds up when GPUs are added. It scales at a fraction of what the GPUs could do. The test is not the speed-up but the share of each step spent waiting for a batch, together with any unexplained growth of the all-reduce, or the jump in throughput when the loader is replaced by one batch that is already on the GPU.
+:::
+
+## What to remember
+
+- Training runs at the smaller of two rates: what the host can supply and what the model can consume. A data-bound job looks healthy and leaves its GPUs idle for part of every step.
+- Ranks split a dataset by shuffling with a shared seed and taking every [G]{.dG}-th sample. The seed must include the epoch number, and every rank must take the same number of steps.
+- Private seeds lose about a third of the data in every epoch and raise no error. Check the deal by counting, as the script does.
+- Do expensive preparation once and keep the result in a memory-mapped file of plain numbers. It beat every number of workers here, and all ranks share one copy of it in memory.
+- Workers buy back computation that must stay in the loop, up to the processor cores available for each GPU. Pinned memory and non-blocking copies matter for batches with many bytes, and hardly at all for tokens.
+- To diagnose, time the wait for each batch, and compare with a run fed by one batch that is already on the GPU. With several ranks, one starved rank stalls the rest inside the all-reduce.
+- The larger the model, the less it asks of the host. The same loader that starved a small model here was nearly enough for a large one.
