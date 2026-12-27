@@ -6,19 +6,15 @@ Every method so far splits training along one direction: the batch, the layers, 
 
 ## One method is never enough
 
-Suppose you are handed a server with eight GPUs of 80 GB each and a model of {{< var c12.large.parameters >}} billion parameters. @sec-memory worked out what training holds for such a model: sixteen bytes for every parameter before a single token is processed, which here comes to {{< var c12.large.state_gb >}} GB. The state alone fills a GPU almost to the brim, and there is no room left for a batch.
+Suppose you are handed a server with eight GPUs of 80 GB each and a model of {{< var c12.large.parameters >}} billion parameters. @sec-memory worked out what training holds for such a model: sixteen bytes for every parameter before a single token is processed, which here comes to {{< var c12.large.state_gb >}} GB. The state alone fills a GPU almost to the brim, and there is no room left for a batch. Ask each method in turn whether it solves the problem alone.
 
-Now go through the methods one at a time and ask each whether it solves the problem alone.
+**Data parallelism** (@sec-data) puts a complete copy of the model on every GPU and gives each copy a share of the batch. It talks the least, one exchange of gradients per step, but every GPU must hold the whole model, and this model does not fit on one. Data parallelism alone cannot even start.
 
-**Data parallelism** (@sec-data) puts a complete copy of the model on every GPU and gives each copy a share of the batch. It talks the least: one exchange of gradients per step. But every GPU must hold the whole model, and this model does not fit on one. Data parallelism alone cannot even start.
-
-**Tensor parallelism** (@sec-tensor) cuts every large matrix into slices and gives each GPU one slice. Cut eight ways, each GPU holds an eighth of the weights, and the model fits easily. The price is paid inside every layer: the slices of a layer are useless without each other, so the GPUs must add up their partial results four times per layer in every training step. That is hundreds of exchanges in one step, and it needs the fastest links there are. Tensor parallelism alone would work here, but it would spend the whole machine on making one model fit when a quarter of the cutting would have done.
+**Tensor parallelism** (@sec-tensor) cuts every large matrix into slices and gives each GPU one slice. Cut eight ways, each GPU holds an eighth of the weights, and the model fits easily. The price is paid inside every layer: the slices of a layer are useless without each other, so the GPUs must add up their partial results four times per layer in every training step. For this model that is {{< var c12.large.l118.calls_tp >}} exchanges for each GPU in one step, and it needs the fastest links there are. Tensor parallelism alone would work here, but it would spend all eight GPUs on making one model fit when cutting it in two would have done.
 
 **Pipeline parallelism** (@sec-pipeline) gives each GPU a run of consecutive layers. It sends very little, one activation across each cut, but the stages wait for one another, and the more stages there are, the larger the share of time lost to waiting.
 
-So each method has a ceiling. Data parallelism is limited by memory, tensor parallelism by the links, the pipeline by idle time. The way out is not to push one way of dividing the work to its limit. Cut the model just far enough that a piece fits on a GPU, using whichever cut is cheapest on this machine, and spend the GPUs that are left on copies.
-
-That is a combination, and it raises three questions. How are the GPUs arranged? Which GPUs exchange what? And how do you pick one arrangement without trying them all?
+So data parallelism is limited by memory, tensor parallelism by the links, and the pipeline by idle time. The way out is to cut the model just far enough that a piece fits on a GPU, using whichever cut is cheapest on this machine, and to spend the GPUs that are left on copies. That is a combination, and it raises three questions. How are the GPUs arranged? Which GPUs exchange what? And how do you pick one arrangement without trying them all?
 
 ## Three cuts through three different dimensions
 
@@ -30,11 +26,7 @@ The reason the methods can be combined at all is that each one cuts a different 
 One model and three ways to cut the work of training it. The methods cut different dimensions, so they can be applied together.
 :::
 
-- Data parallelism cuts the **batch**. Each GPU has the whole model and a share of [B]{.dB}.
-- Pipeline parallelism cuts the **depth**. Each GPU has some of the [L]{.dL} layers, in full width.
-- Tensor parallelism cuts the **width**. Each GPU has every layer, but only a slice of each matrix.
-
-Cuts in different directions multiply, as they do in a loaf of bread. Take two copies of the model. Cut each copy into two pipeline stages. Cut each stage into two slices. That makes 2 * 2 * 2 = 8 pieces, one for each GPU.
+Data parallelism cuts the batch, pipeline parallelism the depth, and tensor parallelism the width. Cuts in different directions multiply, as they do in a loaf of bread. Take two copies of the model. Cut each copy into two pipeline stages. Cut each stage into two slices. That makes 2 * 2 * 2 = 8 pieces, one for each GPU.
 
 An arrangement like this is called a **layout** in this chapter, and it is written as three numbers:
 
@@ -46,9 +38,9 @@ How many layouts are there for eight GPUs? The first script of the chapter lists
 
 {{< include _generated/out_c12_layout.html >}}
 
-There are {{< var c12.layouts >}} ways to write 8 as a product of three numbers when the order matters, and it does matter: 4 * 2 * 1 is four copies of a two-stage pipeline, and 2 * 4 * 1 is two copies of a four-stage pipeline. Ten is few enough to measure them all, which this chapter does. With 64 GPUs there are 28 layouts, with 512 there are 55, and each trial at that scale is expensive. That is why the chapter ends with a way of choosing by arithmetic.
+There are {{< var c12.layouts >}} ways to write 8 as a product of three numbers when the order matters, and it does matter: 4 * 2 * 1 is four copies of a two-stage pipeline, and 2 * 4 * 1 is two copies of a four-stage pipeline. That is few enough to measure them all, which this chapter does. With 64 GPUs there are 28 layouts, with 512 there are 55, and each trial at that scale is expensive, which is why @sec-hybrid-choose works out a way of choosing by arithmetic.
 
-The other methods of the book fit into the same picture. Sharding the training state, as the ZeRO and FSDP of @sec-zero do, adds no new cut: it changes what the copies store. The sequence parallelism of @sec-sequence rides on the tensor-parallel group. The context parallelism of @sec-context cuts a fourth dimension, the [S]{.dS} tokens of a sequence, and the expert parallelism of @sec-expert a fifth, the experts of a mixture-of-experts layer. With all five the product has five factors and each GPU has five coordinates. The code of this chapter stays with three, because three already show everything that is new.
+The other methods of the book fit into the same picture. Sharding the training state, as the ZeRO and FSDP of @sec-zero do, adds no new cut: it changes what the copies store. The sequence parallelism of @sec-sequence rides on the tensor-parallel group. The context parallelism of @sec-context cuts a fourth dimension, the [S]{.dS} tokens of a sequence, and the expert parallelism of @sec-expert a fifth, the experts of a mixture-of-experts layer. With all five the product has five factors and each GPU has five coordinates. This chapter builds and measures the combination of three, because three already show everything that is new about combining. Context and expert parallelism were each measured alone in their own chapters. Here they are not run inside a layout: @sec-hybrid-natural places them by reasoning from those measurements.
 
 ## Every GPU gets three coordinates
 
@@ -70,7 +62,7 @@ In the table above for the layout 2 * 2 * 2, GPU 5 has the coordinates (1, 0, 1)
 The layout 2 * 2 * 2 as a box. Every GPU is a corner, and every edge is a pair of GPUs that talk. The three directions of edge are the three kinds of conversation.
 :::
 
-@fig-c12-cube draws the same table as a box with a GPU at each corner. The four edges running across join the slices of a stage, the four running down are the pipes, and the four running into the page join the copies. A GPU sits on exactly one edge of each kind and never talks to a GPU that is not at the other end of one of them. GPU 5 and GPU 2 have nothing to say to each other.
+@fig-c12-cube draws the same table as a box with a GPU at each corner. The four edges running across join the slices of a stage, the four running down are the pipes, and the four running into the page join the copies. A GPU sits on exactly one edge of each kind and talks to nobody else: GPU 5 and GPU 2 have nothing to say to each other.
 
 Why is the slice the fastest-moving digit? Ranks are handed out machine by machine, so GPUs with neighbouring ranks sit in the same server, joined by its best links. Tensor parallelism talks most often, so its groups get the shortest wires, and the copies, which talk once per step, end up far apart. On the server used in this book every pair of GPUs has the same direct link, as @sec-cluster found, so the order changes nothing here. On a cluster of several servers it decides whether the job is usable.
 
@@ -86,7 +78,7 @@ Pipes need no group. A stage talks to one GPU before it and one after it, and a 
 
 ## One step, three conversations
 
-With the groups in place, a training step on a combined layout is the step of each method, nested. The animation follows one step on the box, with two microbatches going through each copy.
+With the groups in place, a training step on a combined layout is the step of each method, nested. The animation follows one step on the box. Each copy cuts its share of the batch into two **microbatches**, the smaller batches that @sec-pipeline sends down a pipe one behind another so that its stages can work at the same time.
 
 ::: {#fig-c12-step}
 {{< include _generated/anim_c12_step.html >}}
@@ -106,7 +98,7 @@ The nesting has a clear order, from the inside out.
 
 **Outermost: data parallelism, once per step.** When the backward pass is over, each GPU holds the gradient of its piece of the model for its copy's share of the batch. It averages that gradient with the GPUs that hold the same piece in the other copies, and then updates its piece on its own.
 
-The whole of this is one function, shown here beside the four things it does.
+All of it is one function, shown here beside the four things it does.
 
 ::: {#fig-c12-code .column-page-right}
 {{< include _generated/panel_c12_step.html >}}
@@ -116,9 +108,9 @@ The forward and backward pass of one training step, as a single GPU of a combine
 
 Three details in this function are worth a second look.
 
-The first is `before` and `after`. A GPU in the first stage reads token ids instead of receiving an activation, and a GPU in the last stage computes the loss instead of sending. A layout without a pipeline has one stage, which is both first and last, and the same function then runs an ordinary forward and backward pass with no message at all. The pure methods are not special cases in the code any more than in the notation.
+The first is `before` and `after`. A GPU in the first stage reads token ids instead of receiving an activation, and a GPU in the last stage computes the loss instead of sending. A layout without a pipeline has one stage, which is both first and last, and the same function then runs an ordinary forward and backward pass with no message at all.
 
-The second is the microbatches. A pipe is only worth having if its stages work at the same time, so each copy cuts its share of the batch into **microbatches** and sends them down the pipe one behind another. While the second stage works on microbatch 0, the first is already busy with microbatch 1. All the forward passes are done first, then all the backward passes. This is the fill and drain of @sec-pipeline, the plainest pipeline schedule there is, and it is enough to see how a pipe behaves inside a combination.
+The second is the microbatches. While the second stage works on microbatch 0, the first is already busy with microbatch 1. All the forward passes are done first, then all the backward passes. This is the fill and drain of @sec-pipeline, the plainest pipeline schedule there is, and it is enough to see how a pipe behaves inside a combination.
 
 The third is the line that makes `fast`. Mixed precision keeps the weights in 32 bits and makes a 16-bit copy to compute with, as @sec-memory found. Here that copy is made once per step. Made once per forward pass, as the automatic setting does, a pipe would hold one copy of the weights for every microbatch in flight.
 
@@ -134,13 +126,13 @@ Every layout agrees with the unsplit model to within {{< var c12.same_gap >}}, o
 
 ## What each cut saves and what it sends
 
-Much of what matters in a layout can be counted from the shape of the model before anything runs. Take one step of the whole job to be [B]{.dB} sequences of [S]{.dS} tokens, and a model of [P]{.dP} parameters in [L]{.dL} layers of width [D]{.dD}.
+Take one step of the whole job to be [B]{.dB} sequences of [S]{.dS} tokens, and a model of [P]{.dP} parameters in [L]{.dL} layers of width [D]{.dD}.
 
 **What a GPU holds.** Copies reduce no weights: each copy is a whole model. The other two cuts divide the layers, so a GPU holds about [P]{.dP} / (PP * TP) parameters, with the same fraction of the gradients and the optimizer state. The activations are a different matter. A GPU keeps activations for the tokens of *its own copy*, [B]{.dB} * [S]{.dS} / DP of them, and for its own layers. More copies mean fewer tokens on each GPU, and more stages mean fewer layers. Tensor parallelism cuts only the activations *inside* a layer. The stream that flows between layers is as wide as the model on every slice.
 
 **What a step sends.** Call one tensor of shape ([B]{.dB}, [S]{.dS}, [D]{.dD}), covering the whole batch, a *stream*. Then, counted over all the GPUs together:
 
-- tensor parallelism sends 4 streams for every layer on every slice, two going forward and two going back: 4 * [L]{.dL} * TP streams;
+- tensor parallelism sends 4 streams for every layer on every slice: 4 * [L]{.dL} * TP streams. The two going forward are in 16-bit numbers and the two going back in 32-bit, so they weigh as much as 3 streams of 32-bit numbers;
 - a pipeline sends 2 streams across every cut, an activation down and a gradient up, on every slice: 2 * (PP - 1) * TP streams;
 - data parallelism sends the gradient once: 4 bytes for every parameter on every GPU, which is about 4 * [P]{.dP} * DP bytes.
 
@@ -148,13 +140,13 @@ The function that the rest of the chapter uses for this is short enough to read 
 
 {{< include _generated/code_c12_sent.html >}}
 
-Two things stand out before any measurement. The first is how unequal the three are. For the smaller of the two models below, one stream is {{< var c12.small.stream_gb >}} GB in 32-bit numbers and the gradient of the whole model is {{< var c12.small.weights_gb >}} GB. A pipeline cut costs two streams. Tensor parallelism costs four streams per layer, and there are {{< var c12.small.layers >}} layers. The second is what each term does *not* depend on. The bytes of tensor parallelism and of the pipeline grow with the batch and not with the weights. The bytes of data parallelism grow with the model and not with the batch. A large model trained on short sequences and a small model trained on long ones will prefer different layouts for this reason alone.
+Two things stand out before any measurement. The first is how unequal the three are. For the smaller of the two models below, one stream is {{< var c12.small.stream_gb >}} GB in 32-bit numbers and the gradient of the whole model is {{< var c12.small.weights_gb >}} GB. A pipeline cut costs two streams on each slice. Tensor parallelism costs four per layer on each slice, and there are {{< var c12.small.layers >}} layers. The second is what each term does *not* depend on. The bytes of tensor parallelism and of the pipeline grow with the batch and not with the weights. The bytes of data parallelism grow with the model and not with the batch. A large model trained on short sequences and a small model trained on long ones will prefer different layouts for this reason alone.
 
 The script that measures the layouts counts every byte the GPUs hand to the network and stops if the count differs from this function by a single byte. It never does: the bytes are pure arithmetic. The time they take is not, and that is what has to be measured.
 
 ## Eight GPUs, ten layouts
 
-The measurement uses a model of {{< var c12.small.parameters >}} billion parameters: {{< var c12.small.layers >}} layers of width {{< var c12.small.width >}}, close to the model of @sec-memory but with a layer count that divides evenly into two, four and eight stages. Its training state fits on one GPU with room to spare. The job is the same in every layout: one step processes {{< var c12.small.batch >}} sequences of {{< var c12.small.tokens >}} tokens, in 16-bit mixed precision. Only the arrangement changes. With eight copies, each copy gets four sequences. With one copy, that copy gets them all. Where there is a pipe, a microbatch is one sequence. For each layout the script runs two steps to warm up, times three, and records the fullest GPU's peak memory and every byte sent.
+The measurement uses a model of {{< var c12.small.parameters >}} billion parameters: {{< var c12.small.layers >}} layers of width {{< var c12.small.width >}}, close to the model of @sec-memory but with a layer count that divides evenly into two, four and eight stages. Its training state fits on one GPU with room to spare. The job is the same in every layout: one step processes {{< var c12.small.batch >}} sequences of {{< var c12.small.tokens >}} tokens, in 16-bit mixed precision. Only the arrangement changes. With eight copies, each copy gets four sequences. With one copy, that copy gets them all. Where there is a pipe, a microbatch is one sequence. For each layout the script runs {{< var c12.warmup >}} steps to warm up, times {{< var c12.steps >}} more and reports the one in the middle, and records the fullest GPU's peak memory and every byte sent. A step is timed from a point where all eight GPUs are ready to the point where the slowest has finished its update.
 
 {{< include _generated/out_c12_small.html >}}
 
@@ -166,12 +158,12 @@ Training speed of the same job in each layout of eight GPUs, measured on the {{<
 
 The fastest layout is {{< var c12.small.best >}}, and the slowest, {{< var c12.small.worst >}}, takes {{< var c12.small.best_over_worst >}} times as long to do the same work on the same hardware. The arrangement alone is worth that factor.
 
-Plain data parallelism wins, for the reason given at the start of the chapter: when the model fits, cutting it buys nothing and every cut has a price. To see the prices, the script runs one more step of each layout with a stopwatch around every message.
+When the model fits, cutting it buys nothing and every cut has a price. To see the prices, the script runs one more step of each layout with a stopwatch around every message.
 
 ::: {#fig-c12-time}
 {{< include _generated/fig_c12_time_small.html >}}
 
-Where the time of one step goes on an average GPU, for each layout. White is computing. The other three are the three conversations. With a stopwatch on every message a step takes a little longer than in the table.
+Where the time of one step goes on an average GPU, for each layout. White is computing. The other three are the three conversations. The totals are longer than in the table, because a stopwatch makes the GPU finish its queued work before and after every message: by {{< var c12.small.stopwatch_least >}}% for the layout with the fewest messages and by {{< var c12.small.stopwatch_most >}}% for the one with the most. Read the proportions, and take the step time from the table.
 :::
 
 ::: {#fig-c12-sent}
@@ -180,11 +172,11 @@ Where the time of one step goes on an average GPU, for each layout. White is com
 Bytes sent in one step by all eight GPUs together, by kind of message.
 :::
 
-Read @fig-c12-time and @fig-c12-sent side by side, one pure method at a time.
+Read @fig-c12-time and @fig-c12-sent side by side.
 
-**Data parallelism, 8 * 1 * 1.** Each GPU hands in {{< var c12.small.l811.dp_gb_each >}} GB of gradients, and the all-reduce takes {{< var c12.small.l811.ms_dp >}} ms, which is {{< var c12.small.l811.share_dp >}}% of the step. That works out at {{< var c12.small.l811.dp_rate >}} GB per second for each GPU, well under the {{< var a100.gpu_to_gpu >}} GB per second that @sec-cluster measured for a plain copy: in an all-reduce every byte is passed on and added more than once. Even so, this is the best deal on the table. The exchange happens once per step, and nothing else in the step waits for anyone.
+**Data parallelism, 8 * 1 * 1.** Each GPU hands in {{< var c12.small.l811.dp_gb_each >}} GB of gradients, and the all-reduce takes {{< var c12.small.l811.ms_dp >}} ms, which is {{< var c12.small.l811.share_dp >}}% of the step. That works out at {{< var c12.small.l811.dp_rate >}} GB per second for each GPU, well under the {{< var a100.gpu_to_gpu >}} GB per second that @sec-cluster measured for a plain copy: in an all-reduce every byte is passed on and added more than once. Even so, the exchange happens once per step, and nothing else in the step waits for anyone.
 
-**A pipeline, 1 * 8 * 1.** This layout sends {{< var c12.small.l181.sent >}} GB in a step, a small fraction of what any other layout sends, and yet its step takes {{< var c12.small.l181.vs_best >}} times as long as that of data parallelism. Its cost is not bytes. A GPU spends {{< var c12.small.l181.share_pp >}}% of the step at the pipe, and most of that is waiting: for the first microbatch to arrive, for the last gradient to come back, and for a neighbour that has more to do. The last stage carries the output layer and the loss on top of its share of the layers, and a pipe moves at the pace of its slowest stage.
+**A pipeline, 1 * 8 * 1.** This layout sends {{< var c12.small.l181.sent >}} GB in a step, a small fraction of what any other layout sends, and yet its step takes {{< var c12.small.l181.vs_best >}} times as long as that of data parallelism. Its cost is not bytes. A GPU spends {{< var c12.small.l181.share_pp >}}% of the step at the pipe, and at {{< var a100.gpu_to_gpu >}} GB per second its share of those bytes would move in a few milliseconds. The rest is waiting: for the first microbatch to arrive, for the last gradient to come back, and for a neighbour that has more to do. The last stage carries the output layer and the loss on top of its share of the layers, and a pipe moves at the pace of its slowest stage.
 
 **Tensor parallelism, 1 * 1 * 8.** This is the opposite case. It sends {{< var c12.small.l118.sent >}} GB in a step, the most of any layout, in {{< var c12.small.l118.calls_tp >}} all-reduces on each GPU. The fast links of this server get through them in {{< var c12.small.l118.ms_tp >}} ms, {{< var c12.small.l118.share_tp >}}% of the step. But the white part of its bar is long too: the computing itself is slower. Each slice holds an eighth of every matrix, yet it still normalises the full-width stream in every layer, multiplies by the whole output layer and works out the loss over the whole vocabulary. Work on tensors that are not cut is repeated on all eight slices.
 
@@ -200,9 +192,9 @@ Ask which layout needs the most memory per GPU, and the natural answer is data p
 
 The explanation is in the arithmetic above. The job's batch is fixed. With eight copies, a GPU sees an eighth of the tokens. With one copy cut eight ways, every GPU sees all of them, and the stream between layers is full width on every slice. What a GPU holds between steps, its weights and optimizer state, shrank from {{< var c12.small.l811.held >}} GB to {{< var c12.small.l118.held >}} GB, and the activations grew by far more than that. The pipelines sit at the other end, around {{< var c12.small.l181.peak >}} GB: a stage holds few layers, so it holds few activations however many tokens pass through.
 
-So "tensor parallelism saves memory" is a half-truth. It saves *weight* memory. Whether a layout saves memory overall depends on what happens to the batch on each GPU, and the only cut that shrinks the tokens a GPU must hold is the one along the batch.
+So "tensor parallelism saves memory" is a half-truth. It saves *weight* memory. The only cut that shrinks the tokens a GPU must hold is the one along the batch.
 
-The mixed layouts are the last thing to read in the table. 4 * 1 * 2 takes {{< var c12.small.l412.step >}} ms a step against {{< var c12.small.l811.step >}} ms for the winner: halving the gradient that the copies must average pays for most of the all-reduces inside the layers. The layouts that mix slices and stages, 2 * 2 * 2 and 1 * 2 * 4, are far behind, and @fig-c12-time shows why. A GPU in 1 * 2 * 4 spends {{< var c12.small.l124.share_talk >}}% of its step in messages. With one sequence per microbatch it makes {{< var c12.small.l124.calls_tp >}} tensor-parallel all-reduces in a single step, each of which costs about {{< var c12.small.l124.ms_per_tp_call >}} ms however little it carries. Combining methods multiplies their message counts: four all-reduces per layer, times the layers of a stage, times the microbatches of the pipe.
+The mixed layouts are the last thing to read in the table. 4 * 1 * 2 takes {{< var c12.small.l412.step >}} ms a step against {{< var c12.small.l811.step >}} ms for 8 * 1 * 1. Each of its GPUs holds half the gradient, so the average over the copies takes {{< var c12.small.l412.ms_dp >}} ms where 8 * 1 * 1 needed {{< var c12.small.l811.ms_dp >}}, and the all-reduces inside the layers add {{< var c12.small.l412.ms_tp >}} ms. The layouts that mix slices and stages, 2 * 2 * 2 and 1 * 2 * 4, are far behind, and @fig-c12-time shows why. A GPU in 1 * 2 * 4 spends {{< var c12.small.l124.share_talk >}}% of its step in messages. With one sequence per microbatch it makes {{< var c12.small.l124.calls_tp >}} tensor-parallel all-reduces in a single step, each of which costs about {{< var c12.small.l124.ms_per_tp_call >}} ms however little it carries. Combining methods multiplies their message counts: four all-reduces per layer, times the layers of a stage, times the microbatches of the pipe.
 
 ## A model that does not fit
 
@@ -216,11 +208,11 @@ Now the case from the opening of the chapter. The second model has {{< var c12.l
 Training speed in each layout that fits, for the model that is too large for one GPU.
 :::
 
-The first row is the point. 8 * 1 * 1 is not slow, it is impossible, and the script knows that before allocating anything: it estimates the memory of each layout by arithmetic and skips the ones that cannot fit. That is more than a convenience. A GPU that runs out of memory in the middle of a collective leaves the other seven waiting for a message that will never come, and the job hangs instead of failing.
+The first row is the point. 8 * 1 * 1 is not slow, it is impossible, and the script knows that before allocating anything: it estimates the memory of each layout by arithmetic and skips the ones that cannot fit. That is more than a convenience. A GPU that runs out of memory in the middle of a collective leaves the other seven waiting for a message that will never come, the hang that @sec-checkpoints takes apart.
 
 Among the layouts that fit, the fastest is {{< var c12.large.best >}}, followed by {{< var c12.large.second >}} and {{< var c12.large.third >}}. That is the advice from the start of the chapter, found by measurement: cut the model just far enough to fit, here in two, and spend every remaining GPU on copies.
 
-It also settles which cut to use for the fitting, at least on this machine. 4 * 1 * 2 and 4 * 2 * 1 both cut the model in two and both keep four copies. With slices the step takes {{< var c12.large.l412.step >}} ms and with stages {{< var c12.large.l421.step >}} ms. The slices send more, {{< var c12.large.l412.sent >}} GB against {{< var c12.large.l421.sent >}} GB, and still win, because on NVLink their {{< var c12.large.l412.calls_tp >}} all-reduces per GPU cost only {{< var c12.large.l412.ms_tp >}} ms, while the two-stage pipe leaves each GPU idle for part of every step. This result belongs to the machine as much as to the methods. The bytes would be the same on a cluster joined by a network ten times slower, and the time for them would not.
+It also settles which cut to use for the fitting, at least on this machine. 4 * 1 * 2 and 4 * 2 * 1 both cut the model in two and both keep four copies. With slices the step takes {{< var c12.large.l412.step >}} ms and with stages {{< var c12.large.l421.step >}} ms. The slices send more, {{< var c12.large.l412.sent >}} GB against {{< var c12.large.l421.sent >}} GB, and still win, because on NVLink their {{< var c12.large.l412.calls_tp >}} all-reduces per GPU cost only {{< var c12.large.l412.ms_tp >}} ms, while a GPU of the two-stage pipe spends {{< var c12.large.l421.ms_pp >}} ms of every step at the pipe, most of it waiting. This result belongs to the machine as much as to the methods. The bytes would be the same on a cluster joined by a network ten times slower, and the time for them would not.
 
 ::: {#fig-c12-memory-large}
 {{< include _generated/fig_c12_memory_large.html >}}
@@ -232,24 +224,27 @@ Peak memory on the fullest GPU for the larger model. The first layout is the one
 
 ## One more knob: the size of a microbatch
 
-The layouts with a pipe were all measured with one sequence per microbatch, the setting that keeps the stages busiest. It is also the setting that produces the most messages, and the first table showed how badly that goes when the stages are themselves cut into slices. A combined layout has knobs that neither method has alone, and this is the most important of them. The last script varies it for four layouts of the smaller model.
+The layouts with a pipe were all measured with one sequence per microbatch, the setting that keeps the stages busiest. It is also the setting that produces the most messages, and the first table showed how badly that goes when the stages are themselves cut into slices. The fifth script varies it for four layouts of the smaller model.
 
 {{< include _generated/out_c12_micro.html >}}
 
-Each line shows both sides of the trade. Larger microbatches mean fewer of them, so fewer messages for each GPU, and a larger share of the step lost while the pipe fills and drains.
+Each line shows both sides of the trade. Larger microbatches mean fewer of them, so fewer messages for each GPU, and a larger share of the step lost while the pipe fills and drains. The "pipe idle" column is that share by arithmetic, (PP - 1) / (microbatches + PP - 1), and not a measurement.
 
-| Layout | 1 sequence | 2 sequences | 4 sequences |
-|---|---:|---:|---:|
-| 4 * 2 * 1 | {{< var c12.micro.l421.m1 >}} ms | {{< var c12.micro.l421.m2 >}} ms | {{< var c12.micro.l421.m4 >}} ms |
-| 1 * 8 * 1 | {{< var c12.micro.l181.m1 >}} ms | {{< var c12.micro.l181.m2 >}} ms | {{< var c12.micro.l181.m4 >}} ms |
-| 2 * 2 * 2 | {{< var c12.micro.l222.m1 >}} ms | {{< var c12.micro.l222.m2 >}} ms | {{< var c12.micro.l222.m4 >}} ms |
-| 1 * 2 * 4 | {{< var c12.micro.l124.m1 >}} ms | {{< var c12.micro.l124.m2 >}} ms | {{< var c12.micro.l124.m4 >}} ms |
+The two layouts that are pipelines and nothing else barely react. Their messages are few at any size, and what larger microbatches save in messages they lose in idle time. The two layouts that also have slices react strongly: 2 * 2 * 2 goes from {{< var c12.micro.l222.m1 >}} ms with one sequence at a time to {{< var c12.micro.l222.m4 >}} ms with four, and 1 * 2 * 4 from {{< var c12.micro.l124.m1 >}} ms to {{< var c12.micro.l124.m4 >}} ms. For them the all-reduces inside the layers are multiplied by the number of microbatches, so each microbatch dropped removes {{< var c12.small.layers >}} * 4 / PP all-reduces from every GPU. {{< var c12.micro.verdict >}} The mixed layouts have the most settings, and so the most ways to be judged unfairly.
 
-: Time of one step for four layouts with a pipe, by the number of sequences in a microbatch. {#tbl-c12-micro}
+The rows with one sequence in a microbatch repeat four measurements of the first table in a separate run of the program, and that gives a check on how far to trust any of these timings. {{< var c12.repeat.sentence >}}
 
-The two layouts that are pipelines and nothing else barely react. Their messages are few at any size, and what larger microbatches save in messages they lose in idle time. The two layouts that also have slices react strongly: 2 * 2 * 2 goes from {{< var c12.micro.l222.m1 >}} ms with one sequence at a time to {{< var c12.micro.l222.m4 >}} ms with four, and 1 * 2 * 4 from {{< var c12.micro.l124.m1 >}} ms to {{< var c12.micro.l124.m4 >}} ms. For them the all-reduces inside the layers are multiplied by the number of microbatches, so each microbatch dropped removes {{< var c12.small.layers >}} * 4 / PP all-reduces from every GPU. None of the tuned layouts catches plain data parallelism at {{< var c12.small.l811.step >}} ms, but the order among the others changes. The mixed layouts have the most settings, and so the most ways to be judged unfairly.
+### A free GPU is not a free machine
 
-## Choosing by arithmetic first
+The rows that waver are the ones with thousands of small messages, and there is a reason. Every message, and every small operation on a GPU, is started by a core of the host processor. In 8 * 1 * 1 a GPU is handed a few large pieces of work and its core has little to do. In 1 * 2 * 4 with one sequence in a microbatch, a core starts {{< var c12.busy.l124.messages >}} messages in a step and the small operations between them, and the step can go no faster than that core does.
+
+The last script of the chapter shows this by measurement. It times three layouts on the machine as it is, and again while a program that does nothing but count runs on every one of the host's {{< var c12.busy.cores >}} cores. Nothing extra runs on the GPUs.
+
+{{< include _generated/out_c12_busy.html >}}
+
+With the host busy, a step of plain data parallelism takes {{< var c12.busy.l811.change >}}. A step of 2 * 2 * 2 takes {{< var c12.busy.l222.times >}} times as long and a step of 1 * 2 * 4 {{< var c12.busy.l124.times >}} times. A layout that sends many small messages needs an idle host as well as idle GPUs, and its timings are only as steady as the rest of the machine is quiet. Every table in this chapter was measured with the GPUs reserved, but on a server whose processor other people were free to use.
+
+## Choosing by arithmetic first {#sec-hybrid-choose}
 
 Ten layouts on one server can all be tried in a few minutes. A job on hundreds of GPUs cannot be explored that way. The measurements suggest a method in three steps, each of which removes most of the candidates.
 
@@ -259,19 +254,19 @@ Ten layouts on one server can all be tried in a few minutes. A job on hundreds o
 Choosing a layout. Each step is arithmetic until the last, which ends with a measurement of the few layouts still standing.
 :::
 
-**Step 1: fit one step in memory.** This is a yes or no question for each layout, and it can be answered on paper. A GPU holds its share of the parameters at 18 bytes each in mixed precision: 4 for the weight, 4 for the gradient, 8 for the optimizer and 2 for the working copy. On top come the activations for the tokens and the layers it sees.
+**Step 1: fit one step in memory.** This is a yes or no question for each layout, and it can be answered on paper. A GPU holds its share of the parameters at 18 bytes each: the 16 bytes of @sec-memory, which are 4 for the weight, 4 for the gradient and 8 for the optimizer, and 2 more for the 16-bit working copy of the weights that the same chapter found mixed precision to add while a step runs. On top come the activations for the tokens and the layers it sees.
 
 {{< include _generated/code_c12_memory.html >}}
 
-The ticks in @fig-c12-memory-small and @fig-c12-memory-large are this function. It was within {{< var c12.small.est_error >}}% of the measured peak for every layout of the smaller model and within {{< var c12.large.est_error >}}% for the larger, which is close enough for a decision that leaves a margin. Its one piece of fine print repays reading. Without a pipe, the gradients arrive during the backward pass as the activations leave, so the two never add up in full, as @sec-memory saw at its highest point. In a pipe they do: the gradient of the first microbatch is already held while the activations of all the others are still waiting.
+The ticks in @fig-c12-memory-small and @fig-c12-memory-large are this function. It was within {{< var c12.small.est_error >}}% of the measured peak for every layout of the smaller model and within {{< var c12.large.est_error >}}% for the larger, which is close enough for a decision that leaves a margin. Its fine print: without a pipe, the gradients arrive during the backward pass as the activations leave, so the two never add up in full. In a pipe they do, because the gradient of the first microbatch is already held while the activations of all the others are still waiting.
 
-**Step 2: reach the batch you want.** The number of sequences in a step belongs to the training recipe, not to the hardware. The DP copies share it out, so each needs at least one sequence. If the batch you want is larger than the copies can hold in one go, the rest comes from accumulating gradients over several passes, as in @sec-recompute, which costs time and almost no extra memory.
+**Step 2: reach the batch you want.** The number of sequences in a step belongs to the training recipe, not to the hardware. The DP copies share it out, so each needs at least one sequence. If the batch is larger than the copies can hold in one go, the rest comes from accumulating gradients over several passes, as in @sec-recompute.
 
 **Step 3: tune for speed.** Among the layouts that are left, estimate the time of a step and try the best few. The estimate needs the counts of the earlier section and four numbers that describe the machine.
 
 {{< include _generated/out_c12_choose.html >}}
 
-The four numbers are at the top of the script. Memory per GPU is {{< var c12.machine.memory_gb >}} GB. The link speed, {{< var c12.machine.link >}} GB per second, is the measurement of @sec-cluster, rounded. The cost of a message before its first byte moves is set to {{< var c12.machine.call_ms >}} ms, close to the {{< var c12.small.l124.ms_per_tp_call >}} ms that the stopwatch found for each of the small all-reduces of 1 * 2 * 4. The last is the compute rate, {{< var c12.machine.tflops >}} TFLOP per second. @sec-cluster measured {{< var a100.bf16 >}} for a bare matrix product, but a training step is not a bare matrix product: taking the pure data-parallel row of the first table and subtracting the time spent in its all-reduce gives about {{< var c12.small.tflops >}} TFLOP per second for each GPU. So the estimate is calibrated on one row and then asked about the other nine.
+The four numbers are at the top of the script. Memory per GPU is {{< var c12.machine.memory_gb >}} GB. The link speed, {{< var c12.machine.link >}} GB per second, is the measurement of @sec-cluster, rounded. The cost of a message before its first byte moves is set to {{< var c12.machine.call_ms >}} ms, close to the {{< var c12.small.l124.ms_per_tp_call >}} ms that the stopwatch found for each of the small all-reduces of 1 * 2 * 4. The last is the compute rate, {{< var c12.machine.tflops >}} TFLOP per second. @sec-cluster measured {{< var a100.bf16 >}} for a bare matrix product, but a training step is not a bare matrix product: taking the pure data-parallel row of the first table and subtracting the time spent in its all-reduce gives about {{< var c12.small.tflops >}} TFLOP per second for each GPU, and the script uses a round number in that neighbourhood. So the estimate is calibrated on one row of the very table it is about to be compared with. Its agreement with that row, 8 * 1 * 1 for the model that fits, proves nothing. The test is the other nine rows, and the nine rows of the second model, which it has never seen.
 
 ::: {#fig-c12-predicted}
 {{< include _generated/fig_c12_predicted.html >}}
@@ -279,15 +274,15 @@ The four numbers are at the top of the script. Memory per GPU is {{< var c12.mac
 The estimated and the measured time of one step for the model that fits, with the layouts in the order the estimate ranks them.
 :::
 
-Start with what the estimate gets right. For the model that fits, its first choice is {{< var c12.small.plan_first >}} and the measured fastest is {{< var c12.small.best >}}: {{< var c12.small.plan_agrees >}}. For the model that does not fit, the first choice is {{< var c12.large.plan_first >}} and the measured fastest is {{< var c12.large.best >}}: {{< var c12.large.plan_agrees >}}. At the other end, it puts {{< var c12.small.plan_last >}} last for the first model and {{< var c12.large.plan_last >}} for the second, and the measured slowest are {{< var c12.small.worst >}} and {{< var c12.large.worst >}}.
+Start with what the estimate gets right. For the model that fits, its first choice is {{< var c12.small.plan_first >}} and the measured fastest is {{< var c12.small.best >}}: {{< var c12.small.plan_agrees >}}, which is the row it was calibrated on. For the model that does not fit, the first choice is {{< var c12.large.plan_first >}} and the measured fastest is {{< var c12.large.best >}}: {{< var c12.large.plan_agrees >}}.
 
-Now what it gets wrong, which @fig-c12-predicted makes plain. A measured step takes between {{< var c12.small.time_low >}} and {{< var c12.small.time_high >}} times the estimate, and the gap is widest where one copy of the model is cut into many slices. The estimate counts operations and bytes, and three costs are neither. Small microbatches are inefficient on a GPU, because every one of the many small operations pays a fixed cost to be started. Work on tensors that are not cut is repeated on every slice. And a pipe waits a little longer than the arithmetic of filling and draining says, because its stages are never perfectly equal. All three push in the same direction, so the estimate is optimistic wherever they matter, and it is closest to the truth for the simplest layouts.
+Now what it gets wrong, which @fig-c12-predicted makes plain. A measured step takes between {{< var c12.small.time_low >}} and {{< var c12.small.time_high >}} times the estimate, and the gap is widest where one copy of the model is cut into many slices. The estimate counts operations and bytes, and it leaves out costs that are neither. One is certain from the code: work on tensors that are not cut, such as the output layer and the loss, is repeated on every slice. Two more are likely, though this chapter did not measure them apart: small microbatches use a GPU poorly, because each of the many small operations pays a fixed cost to be started, and a pipe waits longer than the arithmetic of filling and draining says, because its stages are never perfectly equal. All of these make a step longer, so the estimate is optimistic wherever they matter, and it is closest to the truth for the simplest layouts.
 
-That is good enough for its purpose, which is to turn a list of fifty layouts into three or four worth measuring.
+That is good enough for its purpose, which is to turn a long list of layouts into three or four worth measuring.
 
-## Which combinations are natural
+## Which combinations are natural {#sec-hybrid-natural}
 
-The same reasoning extends to the methods this chapter did not run. Each has a natural place in a layout, decided by how often it talks and what it needs from the link.
+Each method has a natural place in a layout, decided by how often it talks and what it needs from the link. The rows for tensor, pipeline and data parallelism in the table below rest on the measurements above. The other four rest on what each method was measured to send in its own chapter, and on nothing run here.
 
 | Method | Cuts | Sends | How often | Natural place |
 |---|---|---|---|---|
@@ -301,24 +296,13 @@ The same reasoning extends to the methods this chapter did not run. Each has a n
 
 : Where each method sits in a layout. The order of the rows is the order of the coordinates, fastest-moving first. {#tbl-c12-axes}
 
-Some pairs fit together so well that they are nearly always used as one. Sequence parallelism shares the tensor-parallel group and, as @sec-sequence measured, removes much of the full-width activations that made 1 * 1 * 8 the fullest layout of this chapter. Slices inside each pipeline stage need no special handling, as the code showed. And sharding only the optimizer state across the copies, the mildest form of ZeRO, fits any layout that already averages gradients across them.
+Some pairs fit together so well that they are nearly always used as one. Sequence parallelism shares the tensor-parallel group and, as @sec-sequence measured, removes much of the full-width activations that made 1 * 1 * 8 the fullest layout of this chapter. And sharding only the optimizer state across the copies, the mildest form of ZeRO, fits any layout that already averages gradients across them.
 
 Other pairs fight.
 
-- **Full sharding with slices or a pipe.** FSDP and tensor parallelism both exist to shrink the weights on a GPU. Using both pays twice for one saving. And full sharding gathers each layer's weights just before using them, which a pipe would make it do again for every microbatch.
+- **Full sharding with slices or a pipe.** FSDP and tensor parallelism both exist to shrink the weights on a GPU, so using both pays twice for one saving. And full sharding gathers each layer's weights just before using them, which a pipe would make it do again for every microbatch.
 - **Slices with many small microbatches.** Measured above: the message counts multiply.
-- **A long pipe with a small batch.** The time lost to filling and draining grows with the stages and shrinks with the microbatches. Many copies leave each copy few sequences to make microbatches from, so DP and PP compete for the same batch.
-- **Slices across a slow link.** The bytes of tensor parallelism do not shrink when the link gets slower. Past the edge of a server, the pipe's two streams per cut are the affordable way to split a model. @sec-many-machines puts numbers on that.
-
-### Reading a real configuration
-
-These rules are enough to read the layout of a large job and see why it was chosen. Two examples, by arithmetic alone.
-
-*A dense model of 70 billion parameters on 64 GPUs of 80 GB, in eight servers.* The state is 70 billion * 18 bytes, about 1,170 GB. The model must be cut into at least fifteen pieces before a GPU can hold one, and into about thirty if half of each GPU is to be left for activations. Slices should stay inside a server, so TP is at most 8. TP = 8 and PP = 4 gives 32 pieces of about 37 GB each, and the three cuts of the pipe fall between servers, where the link is slow and the pipe's few messages are the right tool. That leaves DP = 2, and the layout is 2 * 4 * 8.
-
-*A mixture-of-experts model on the same cluster.* Most of its parameters are in the experts, and an expert is too small to be worth slicing. Instead the experts are dealt out across GPUs that would otherwise be plain copies: with an expert-parallel group of eight, each GPU holds an eighth of the experts and a full share of everything else. The layout reads as data parallelism in which the copies are not quite copies, with a pipe for depth.
-
-Both readings follow the three steps: what must be cut for a piece to fit, which cut suits which link, and copies with whatever is left.
+- **Slices across a slow link.** The bytes of tensor parallelism do not shrink when the link gets slower. Past the edge of a server, the pipe's two streams per cut are the affordable way to split a model, and @sec-many-machines puts numbers on that.
 
 ## Check yourself
 
@@ -337,7 +321,7 @@ Because bytes are only one of three costs. The pipeline sends the least and lose
 :::
 
 ::: {.callout-note collapse="true" title="Find the flaw: tensor parallelism cuts every matrix eight ways, so 1 * 1 * 8 needs the least memory of any layout of eight GPUs."}
-It needs the least memory for weights. But with one copy of the model, every GPU sees every token of the batch, and the stream between layers is full width on every slice. In the measurement of this chapter 1 * 1 * 8 was the fullest layout of all, about twice as full as plain data parallelism.
+It needs the least memory for weights. But with one copy of the model, every GPU sees every token of the batch, and the stream between layers is full width on every slice. In the measurement of this chapter 1 * 1 * 8 was the fullest layout of all, at {{< var c12.small.tp_over_dp_memory >}} times the memory of plain data parallelism.
 :::
 
 ## What to remember

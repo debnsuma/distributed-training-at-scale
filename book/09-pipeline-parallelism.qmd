@@ -42,7 +42,7 @@ A stage needs two operations, and they are the forward and backward halves of an
 
 Three details in this short listing carry the method. In `forward`, the line `came_in.requires_grad_()` tells PyTorch to treat the incoming activation as something to compute a gradient for, as if it were a weight. That is what makes the gradient to send back appear in `came_in.grad` after the backward pass. The line `self.held[i] = (came_in, out)` keeps the output of microbatch `i`, and with it every intermediate result of this stage's layers, alive until the backward pass comes for it. And in `backward`, `out.backward(gradient)` starts the backward walk not from a loss but from the gradient that arrived from the next stage. Only the last stage has a real loss to start from.
 
-Before splitting anything, here is the model whole, on one GPU. This run is the yardstick for the rest of the chapter: the speed to beat and the memory to divide. It processes a step as {{< var c09.one_m >}} small batches of {{< var c09.sequences >}} sequences each, one after another, adding up their gradients before a single update of the weights. Why a step is fed in small pieces will become clear in a moment.
+Before splitting anything, here is the model whole, on one GPU. This run is the yardstick for the rest of the chapter: the speed to beat and the memory to divide. It processes a step as {{< var c09.one_m >}} small batches of {{< var c09.sequences >}} sequences each, one after another, adding up their gradients before a single update of the weights. The reason a step is fed in small pieces is the subject of @sec-pipeline-microbatches.
 
 {{< include _generated/out_c09_one_gpu.html >}}
 
@@ -64,13 +64,13 @@ The timetable makes the problem impossible to miss. A batch occupies exactly one
 
 So the plain split buys memory and nothing else. Each GPU holds a quarter of the model, which may be the difference between training and not training at all, but the four GPUs together do the work of one.
 
-## Microbatches: filling the line
+## Microbatches: filling the line {#sec-pipeline-microbatches}
 
 A real assembly line does not wait for one car to be finished before starting the next. As soon as the first station has passed a car on, it starts another.
 
 A pipeline can do the same if the batch is cut into smaller pieces. Split a batch of 32 sequences into 8 **microbatches** of 4 sequences each. GPU 0 runs microbatch 0 and passes it on, then immediately starts microbatch 1 while GPU 1 works on microbatch 0. After a few ticks every GPU has a microbatch of its own.
 
-Does cutting the batch change what is learned? It does not. The loss of a batch is the average of the losses of its examples, so the gradient of the batch is the average of the gradients of its microbatches. Each stage simply lets the gradients of the microbatches add up, and updates its weights once, after the last one. This is the **gradient accumulation** that @sec-data used to build a large batch out of small ones, and it is why the one-GPU baseline above was fed its step in pieces: the two runs do the same arithmetic.
+Does cutting the batch change what is learned? It does not. The loss of a batch is the average of the losses of its examples, so the gradient of the batch is the average of the gradients of its microbatches. Each stage simply lets the gradients of the microbatches add up, and updates its weights once, after the last one. This is **gradient accumulation**, the method @sec-data named for building a large batch out of small ones and @sec-recompute measures on its own, and it is why the one-GPU baseline above was fed its step in pieces: the two runs do the same arithmetic.
 
 The simplest timetable built on this idea is **fill and drain**, also known as the GPipe schedule or as all-forward-all-backward. Every stage runs the forward passes of all the microbatches, one after another, which fills the pipeline. Then every stage runs all the backward passes, which drains it.
 

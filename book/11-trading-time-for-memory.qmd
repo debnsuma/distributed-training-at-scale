@@ -153,7 +153,7 @@ One batch on one model is a single point. The fourth script moves along the two 
 Peak memory against depth, at 1,024 tokens. Both lines rise, because a deeper model has more parameters. The plain line rises faster.
 :::
 
-Start with depth. Each added layer costs the plain step {{< var c11.depth.plain_per_layer >}} GB and the recomputed step {{< var c11.depth.recompute_per_layer >}} GB. The second number has a familiar look. One layer of this model has about 51 million parameters, and 16 bytes for each of them is {{< var c11.depth.state_per_layer >}} GB. So with recomputation a new layer costs what its parameters cost and almost nothing more, the "almost" being one more checkpoint. The activations no longer grow with the depth of the model. That is the practical meaning of the square-root rule's promise, and here the result is better than the rule promised.
+Start with depth. Each added layer costs the plain step {{< var c11.depth.plain_per_layer >}} GB and the recomputed step {{< var c11.depth.recompute_per_layer >}} GB. The second number has a familiar look. One layer of this model has about {{< var c11.depth.layer_millions >}} million parameters, and 16 bytes for each of them is {{< var c11.depth.state_per_layer >}} GB. So with recomputation a new layer costs what its parameters cost and almost nothing more, the "almost" being one more checkpoint. The activations no longer grow with the depth of the model. That is the practical meaning of the square-root rule's promise, and here the result is better than the rule promised.
 
 ::: {#fig-c11-length}
 {{< include _generated/fig_c11_length.html >}}
@@ -161,7 +161,7 @@ Start with depth. Each added layer costs the plain step {{< var c11.depth.plain_
 Peak memory against sequence length for the full {{< var c11.layers >}} layers. The plain step leaves the chart at {{< var c11.length.last_tokens >}} tokens: it does not fit on the GPU.
 :::
 
-Now length, where the parameters stay fixed and only the activations grow. The plain step grows its activations in step with the sequence, reaches {{< var c11.length.t2048.plain >}} GB at 2,048 tokens, and at {{< var c11.length.last_tokens >}} tokens does not run at all on a GPU with {{< var c11.length.card >}} GB. The recomputed step grows by only {{< var c11.length.recompute_growth >}} GB while the sequences grow {{< var c11.length.times_longer >}} times longer, and trains the batch of {{< var c11.length.last_tokens >}} tokens in {{< var c11.length.last.recompute >}} GB. The step that could not be run now runs with most of the GPU to spare, at {{< var c11.length.last.recompute_s >}} seconds a step. The script holds itself to 80 GB on any machine that has more, so the same step fails in the same way on the {{< var spark.name >}}, whose GPU shares {{< var spark.memory_gb >}} GB with the rest of the machine.
+Now length, where the parameters stay fixed and only the activations grow. The plain step grows its activations in step with the sequence, reaches {{< var c11.length.t2048.plain >}} GB at 2,048 tokens, and at {{< var c11.length.last_tokens >}} tokens does not run at all on a GPU with {{< var c11.length.card >}} GB. The recomputed step grows by only {{< var c11.length.recompute_growth >}} GB while the sequences grow {{< var c11.length.times_longer >}} times longer, and trains the batch of {{< var c11.length.last_tokens >}} tokens in {{< var c11.length.last.recompute >}} GB. The step that could not be run now runs with most of the GPU to spare, at {{< var c11.length.last.recompute_s >}} seconds a step. The script holds itself to 80 GB on any machine that has more, and on the {{< var spark.name >}} that limit is what makes the failure a clean one. Its GPU shares {{< var spark.memory_gb >}} GB with the rest of the machine, and when this step was first tried there without the limit it did not end in an error the script could catch: the machine ran short of memory as a whole, and the operating system killed the process. With the limit in place PyTorch refuses the allocation itself, and the step fails in the same way on both machines.
 
 The price stays where it was. At every size where both versions fit, the recomputed step is about a third slower. Recomputation is a fixed tax on time in exchange for a saving in memory that grows with the batch, which is why it is worth more the longer the sequences are.
 
@@ -197,59 +197,59 @@ It rests on one fact. The loss of a batch is the mean of the losses of its examp
 
 $$\frac{l_1 + l_2 + \dots + l_8}{8} = \frac{1}{4} * \frac{l_1 + l_2}{2} + \frac{1}{4} * \frac{l_3 + l_4}{2} + \frac{1}{4} * \frac{l_5 + l_6}{2} + \frac{1}{4} * \frac{l_7 + l_8}{2}$$
 
-The left side is the loss of the batch of eight. The right side is the same number, written as four batches of two, each divided by four. Gradients add the same way, as long as the weights do not change in between. So the gradient of a batch of eight can be collected two sequences at a time: run two, compute their gradient, leave it there; run the next two and *add* their gradient to it; and so on. After the fourth pair the sum is the gradient the batch of eight would have given, and the optimizer takes one step. The small batches are called **micro-batches**, and the method is the **gradient accumulation** that @sec-data first mentioned.
+The left side is the loss of the batch of eight. The right side is the same number, written as four batches of two, each divided by four. Gradients add the same way, as long as the weights do not change in between. So the gradient of a batch of eight can be collected two sequences at a time: run two, compute their gradient, leave it there; run the next two and *add* their gradient to it; and so on. After the fourth pair the sum is the gradient the batch of eight would have given, and the optimizer takes one step. The small batches are called **microbatches**, the same pieces that keep the pipeline of @sec-pipeline busy, and the method is the **gradient accumulation** that @sec-data first mentioned.
 
 ::: {#fig-c11-accumulate}
 {{< include _generated/anim_c11_accumulate.html >}}
 
-A batch of 8 as four micro-batches of 2. Only one micro-batch of activations is ever in memory. The gradients stay and add up.
+A batch of 8 as four microbatches of 2. Only one microbatch of activations is ever in memory. The gradients stay and add up.
 :::
 
 PyTorch makes this almost too easy, because `backward()` has always added to the gradients already present. That is the reason an ordinary training loop has to clear them after every step. Accumulation is that loop with the clearing, and the optimizer step, moved outside:
 
 {{< include _generated/code_c11_accumulated.html >}}
 
-The one line that needs care is the division. Each micro-batch's loss is already a mean over its own sequences, so it is divided by the number of micro-batches to make the total a mean over the whole batch. Leave the division out and the gradient is four times too large.
+The one line that needs care is the division. Each microbatch's loss is already a mean over its own sequences, so it is divided by the number of microbatches to make the total a mean over the whole batch. Leave the division out and the gradient is four times too large.
 
-The sixth script computes the gradient of a batch of {{< var c11.acc.batch >}} sequences in one piece, then again with micro-batches of 4, 2 and 1, and compares.
+The sixth script computes the gradient of a batch of {{< var c11.acc.batch >}} sequences in one piece, then again with microbatches of 4, 2 and 1, and compares.
 
 {{< include _generated/out_c11_accumulate.html >}}
 
 ::: {#fig-c11-micro}
 {{< include _generated/fig_c11_micro.html >}}
 
-Peak memory for the same batch of {{< var c11.acc.batch >}} sequences, fed in micro-batches of different sizes.
+Peak memory for the same batch of {{< var c11.acc.batch >}} sequences, fed in microbatches of different sizes.
 :::
 
 The last column settles correctness. The accumulated gradient differs from the whole-batch gradient by at most {{< var c11.acc.worst_diff >}} percent of the largest gradient, which is 32-bit rounding again. The optimizer receives the same gradient either way.
 
-The memory column is the saving: {{< var c11.acc.m8.peak >}} GB for the batch in one piece, {{< var c11.acc.m1.peak >}} GB one sequence at a time, {{< var c11.acc.saved >}} GB less. The time column is the price, and it is modest. Feeding the batch one sequence at a time is {{< var c11.acc.slower_pct >}} percent slower than feeding it whole, because this GPU is used a little less efficiently by small pieces.
+The memory column is the saving: {{< var c11.acc.m8.peak >}} GB for the batch in one piece, {{< var c11.acc.m1.peak >}} GB one sequence at a time, {{< var c11.acc.saved >}} GB less. The time column is the price, and it is modest. Feeding the batch one sequence at a time is {{< var c11.acc.slower_pct >}} percent slower than feeding it whole, most probably because a GPU is used a little less efficiently by small pieces, and partly because every piece pays the fixed costs of a pass again. The script does not separate the two.
 
-There is one number here that does not match what @sec-memory would predict, and it is worth finding. Two micro-batches of 4 peak at {{< var c11.acc.m4.peak >}} GB. But a plain step on a batch of 4 was measured earlier in this chapter at {{< var c11.plain_peak >}} GB. The same four sequences are in memory in both cases, and the accumulated step needs {{< var c11.acc.over_plain4 >}} GB more. The difference is the gradients. In a plain step the gradients do not exist during the forward pass; they appear during the backward pass, while the activations are being released. In an accumulated step, the gradients of the earlier micro-batches sit in memory for the whole forward pass of the next one. All four terms are present at full size at the same moment: weights, optimizer state, a complete set of gradients, and a micro-batch of activations. Accumulation costs 4 bytes per parameter at the peak that a plain step of the same size does not pay.
+There is one number here that does not match what @sec-memory would predict, and it is worth finding. Two microbatches of 4 peak at {{< var c11.acc.m4.peak >}} GB. But a plain step on a batch of 4 was measured earlier in this chapter at {{< var c11.plain_peak >}} GB. The same four sequences are in memory in both cases, and the accumulated step needs {{< var c11.acc.over_plain4 >}} GB more. The difference is the gradients. In a plain step the gradients do not exist during the forward pass; they appear during the backward pass, while the activations are being released. In an accumulated step, the gradients of the earlier microbatches sit in memory for the whole forward pass of the next one. All four terms are present at full size at the same moment: weights, optimizer state, a complete set of gradients, and a microbatch of activations. Accumulation costs 4 bytes per parameter at the peak that a plain step of the same size does not pay.
 
 It is also worth being exact about what accumulation does *not* do. It does not make training faster. A batch of 8 in four pieces takes about as long as a batch of 8 in one, because the same tokens go through the same layers. What it does is make the batch of 8 possible on a GPU that can hold only 2 at a time, and so separate two things that seemed tied together: the batch the optimizer sees, and the batch the memory has to hold.
 
 ## When the sum is not the same
 
-"The gradient of a mean is the mean of the gradients" needs every example to be treated independently of the others and every micro-batch to be weighted fairly. The seventh script uses a very small model on the CPU to break each condition in turn.
+"The gradient of a mean is the mean of the gradients" needs every example to be treated independently of the others and every microbatch to be weighted fairly. The seventh script uses a very small model on the CPU to break each condition in turn.
 
 {{< include _generated/out_c11_differs.html >}}
 
-**Uneven micro-batches.** If the batch does not divide evenly, the last micro-batch is short. Weighted by its share of the batch, the sum is still exact. Counted as an equal third, as a careless loop would do, the short micro-batch has too much say, and the gradient is {{< var c11.differs.unweighted >}} percent off in this example.
+**Uneven microbatches.** If the batch does not divide evenly, the last microbatch is short. Weighted by its share of the batch, the sum is still exact. Counted as an equal third, as a careless loop would do, the short microbatch has too much say, and the gradient is {{< var c11.differs.unweighted >}} percent off in this example.
 
-**Batch normalisation.** A batch-norm layer subtracts the mean of the batch it is given. Give it two examples at a time and it uses the mean of those two, not of all eight, so each micro-batch computes a different function from the one the whole batch computes. The gradients are {{< var c11.differs.batch_norm >}} percent apart: not a rounding difference but a different answer. This is the main reason accumulation needs thought in vision models. Language models are safe, because their normalisation layers look at one token at a time and never across the batch, which is what the first result in the output shows.
+**Batch normalisation.** A batch-norm layer subtracts the mean of the batch it is given. Give it two examples at a time and it uses the mean of those two, not of all eight, so each microbatch computes a different function from the one the whole batch computes. The gradients are {{< var c11.differs.batch_norm >}} percent apart: not a rounding difference but a different answer. This is the main reason accumulation needs thought in vision models. Language models are safe, because their normalisation layers look at one token at a time and never across the batch, which is what the first result in the output shows.
 
-**Clipping.** Training loops usually limit the length of the gradient to stop a rare bad batch from throwing the weights far away. That limit belongs after the sum, once, just before the optimizer step: done there, the result is identical. Clipping every micro-batch's gradient before adding it gives something else, {{< var c11.differs.clip_each >}} percent away here.
+**Clipping.** Training loops usually limit the length of the gradient to stop a rare bad batch from throwing the weights far away. That limit belongs after the sum, once, just before the optimizer step: done there, the result is identical. Clipping every microbatch's gradient before adding it gives something else, {{< var c11.differs.clip_each >}} percent away here.
 
-Two more things belong with these. Dropout draws a fresh random mask for each micro-batch, so an accumulated gradient is not bit-for-bit the gradient of the one large batch, but it is an equally good estimate, and nothing needs fixing. And anything that counts steps, a learning-rate schedule above all, should count optimizer steps and not micro-batches.
+Two more things belong with these. Dropout draws a fresh random mask for each microbatch, so an accumulated gradient is not bit-for-bit the gradient of the one large batch, but it is an equally good estimate, and nothing needs fixing. And anything that counts steps, a learning-rate schedule above all, should count optimizer steps and not microbatches.
 
 ## Small gradients and 16-bit numbers
 
-Dividing each loss by the number of micro-batches makes every gradient smaller. In 32-bit arithmetic that is harmless. In mixed precision, where the model's arithmetic runs in 16 bits, whether it is harmless depends on which 16-bit format is used.
+Dividing each loss by the number of microbatches makes every gradient smaller. In 32-bit arithmetic that is harmless. In mixed precision, where the model's arithmetic runs in 16 bits, whether it is harmless depends on which 16-bit format is used.
 
 There are two. **fp16** spends its bits on precision and has a narrow range: it cannot hold a number much smaller than 0.00000006. **bf16**, the format that @sec-cluster timed, has less precision and the same range as a 32-bit number. A gradient that falls below the range of its format is stored as exactly zero, and a zero teaches the weight nothing.
 
-The last script isolates the place where this bites hardest, the output layer. The loss is a mean over {{< var c11.scaling.tokens >}} tokens, each choosing among {{< var c11.scaling.vocab >}} possible next tokens, so the gradient arriving at any one of those 131 million scores is minute.
+The last script isolates the place where this bites hardest, the output layer. The loss is a mean over {{< var c11.scaling.tokens >}} tokens, each choosing among {{< var c11.scaling.vocab >}} possible next tokens, so the gradient arriving at any one of those {{< var c11.scaling.scores_millions >}} million scores is minute.
 
 {{< include _generated/code_c11_scaled.html >}}
 
@@ -257,7 +257,7 @@ The last script isolates the place where this bites hardest, the output layer. T
 
 In fp16, {{< var c11.scaling.fp16_lost >}} percent of the gradients arriving at the scores are turned into zeros. The few that survive belong to the correct next tokens, which carry most of the size of the gradient, so the weight's gradient is wrong by only {{< var c11.scaling.fp16_error >}} percent when measured by length. But the damage is systematic: {{< var c11.scaling.fp16_untrained >}} percent of the tokens in the vocabulary receive no gradient at all from this batch, where they should each have received a small push.
 
-The repair is **loss scaling**. Multiply the loss by a large constant, here 65,536, before the backward pass. Every gradient is then 65,536 times larger on its way through the 16-bit tensors and survives. When the gradients arrive at the weights, which are 32-bit, divide them by the same constant. The second set of results shows the effect: no token left without a gradient. PyTorch's gradient scaler automates this and adjusts the constant as training goes. With accumulation, it unscales and steps once per optimizer step, not once per micro-batch.
+The repair is **loss scaling**. Multiply the loss by a large constant, here 65,536, before the backward pass. Every gradient is then 65,536 times larger on its way through the 16-bit tensors and survives. When the gradients arrive at the weights, which are 32-bit, divide them by the same constant. The second set of results shows the effect: no token left without a gradient. PyTorch's gradient scaler automates this and adjusts the constant as training goes. With accumulation, it unscales and steps once per optimizer step, not once per microbatch.
 
 bf16 needs none of it. Its range is that of a 32-bit number, so the small gradients survive on their own, at the cost of a slightly coarser result. That is why bf16 is the usual choice wherever the hardware supports it, and why this book uses it.
 
@@ -267,9 +267,9 @@ Both trades in this chapter happen on a single GPU, and both stay in use when th
 
 Recomputation is the natural partner of the methods that split the model's state across GPUs. Sharding the weights, gradients and optimizer state, as the ZeRO and FSDP of @sec-zero do, divides the 16 bytes per parameter by the number of GPUs and leaves the activations exactly as they were. Recomputation shrinks the activations and leaves the 16 bytes alone. Each removes what the other cannot, and large runs commonly switch on both.
 
-Micro-batches were already at work in the pipeline parallelism of @sec-pipeline, where the layers of a model are spread over several GPUs in a row. There the batch is cut into micro-batches for a different reason, so that every GPU in the row has something to work on at once, but the bookkeeping is the same: gradients are accumulated over the micro-batches and the optimizer steps once. The data parallelism of @sec-data is accumulation across space instead of time: several GPUs each process a micro-batch in the same moment and their gradients are added. All three multiply together. The batch the optimizer sees is the micro-batch on one GPU, times the number of GPUs sharing the data, times the number of accumulation steps.
+Microbatches were already at work in the pipeline parallelism of @sec-pipeline, where the layers of a model are spread over several GPUs in a row. There the batch is cut into microbatches for a different reason, so that every GPU in the row has something to work on at once, but the bookkeeping is the same: gradients are accumulated over the microbatches and the optimizer steps once. The data parallelism of @sec-data is accumulation across space instead of time: several GPUs each process a microbatch in the same moment and their gradients are added. All three multiply together. The batch the optimizer sees is the microbatch on one GPU, times the number of GPUs sharing the data, times the number of accumulation steps.
 
-That gives an order in which to reach for things when a step does not fit. First shrink the micro-batch and accumulate, because it costs almost no time. Then recompute, which costs about a third more arithmetic per step and removes most of what is left of the activations. When the 16 bytes per parameter themselves do not fit, nothing on one GPU helps, and the model's state has to be spread over several, with the sharding of @sec-zero or by cutting the model itself as @sec-tensor and @sec-pipeline do.
+That gives an order in which to reach for things when a step does not fit. First shrink the microbatch and accumulate, because it costs almost no time. Then recompute, which costs about a third more arithmetic per step and removes most of what is left of the activations. When the 16 bytes per parameter themselves do not fit, nothing on one GPU helps, and the model's state has to be spread over several, with the sharding of @sec-zero or by cutting the model itself as @sec-tensor and @sec-pipeline do.
 
 ## Check yourself
 
@@ -284,11 +284,11 @@ About 2.4 seconds. Recomputation runs every block forward one extra time, so it 
 :::
 
 ::: {.callout-note collapse="true" title="A job wants a batch of 64, and 16 sequences fit in memory. What has to change in the training loop?"}
-Run four micro-batches of 16. Divide each micro-batch's loss by 4, call backward after each, and step the optimizer and clear the gradients only after the fourth. Clip the gradient once, just before that step. The peak is a little higher than a plain step of 16, because a full set of gradients is held during the later forward passes.
+Run four microbatches of 16. Divide each microbatch's loss by 4, call backward after each, and step the optimizer and clear the gradients only after the fourth. Clip the gradient once, just before that step. The peak is a little higher than a plain step of 16, because a full set of gradients is held during the later forward passes.
 :::
 
 ::: {.callout-note collapse="true" title="Find the flaw: recomputation with one checkpoint per block uses more memory than the square-root rule's larger segments, because it keeps more checkpoints."}
-It keeps more checkpoints, but a checkpoint is one tensor of shape (B, S, D) while a block's working tensors are about twenty times that. The square-root rule assumes the two are the same size. Measured on this model, segments of one block give the lowest peak, and the step time is the same for every segment size.
+It keeps more checkpoints, but a checkpoint is one tensor of shape (B, S, D) while a block's working tensors are about {{< var c11.ratio >}} times that. The square-root rule assumes the two are the same size. Measured on this model, segments of one block give the lowest peak, and the step time is the same for every segment size.
 :::
 
 ## What to remember
@@ -296,6 +296,6 @@ It keeps more checkpoints, but a checkpoint is one tensor of shape (B, S, D) whi
 - Activations are the one part of training memory that can be rebuilt. Recomputation keeps a checkpoint per block and reruns each block during the backward pass. The gradients are the same.
 - It removes almost all activation memory, so the peak falls to the 16 bytes per parameter plus about one block. It costs one extra forward pass, about a third more time per step, whatever the segment size.
 - In a transformer a checkpoint is far smaller than a block's working tensors, so one block per segment is best. Which half of a block is worth recomputing on its own depends on whether attention stores its table of scores.
-- Gradient accumulation feeds a large batch as micro-batches and steps once. With the loss divided by the number of micro-batches it gives the same gradient, for a little more time, and holds one micro-batch of activations plus a full set of gradients.
-- The sum stops being exact with batch normalisation, with unweighted uneven micro-batches, and with clipping applied to each micro-batch. Clip once, after the sum.
+- Gradient accumulation feeds a large batch as microbatches and steps once. With the loss divided by the number of microbatches it gives the same gradient, for a little more time, and holds one microbatch of activations plus a full set of gradients.
+- The sum stops being exact with batch normalisation, with unweighted uneven microbatches, and with clipping applied to each microbatch. Clip once, after the sum.
 - fp16 turns very small gradients into zeros and needs loss scaling. bf16 has the range of a 32-bit number and does not.

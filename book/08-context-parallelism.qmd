@@ -218,7 +218,7 @@ The all-to-all before attention, for 16 tokens, 8 heads and 4 GPUs. Each GPU kee
 
 {{< include _generated/code_c08_swap.html >}}
 
-Three exchanges carry the queries, keys and values one way, and a fourth carries the outputs back. Between them sits plain attention over the whole sequence, with no ring and no running softmax.
+Three exchanges carry the queries, keys and values one way, and a fourth carries the outputs back. The first three could be packed into a single exchange, since they happen at the same moment, so the method needs two rounds of communication however many GPUs there are. Between them sits plain attention over the whole sequence, with no ring and no running softmax.
 
 {{< include _generated/out_c08_swap_g8.html >}}
 
@@ -227,12 +227,12 @@ Set the two methods side by side, for {{< var c08.long >}} tokens on 8 GPUs.
 | | Ring | All-to-all |
 |---|---|---|
 | What moves | keys and values | queries, keys, values, outputs |
-| Rounds of communication | $\dG - 1$, one after another | 2, each a single exchange |
+| Rounds of communication | $\dG - 1$, one after another | 2, one before attention and one after |
 | Sent by one GPU for one layer | {{< var c08.g8.swap.ring_sent_mb >}} MB | {{< var c08.g8.swap.swap_sent_mb >}} MB |
 | Scores one GPU faces | $\dH * (\dS / \dG) * (\dS / \dG)$ | $(\dH / \dG) * \dS * \dS$ |
 | Limit on [G]{.dG} | none | must divide the number of heads |
 
-The all-to-all wins on communication, and the gap widens with more GPUs. In the ring every block visits every GPU, so each GPU sends its keys and values $\dG - 1$ times. In the all-to-all every number moves at most once each way, so a GPU never sends more than four tensors' worth however many GPUs there are. It also needs only two rounds, which matters on slow links, where every round pays a fixed cost.
+The all-to-all wins on communication, and the gap widens with more GPUs. In the ring every block visits every GPU, so each GPU sends its keys and values $\dG - 1$ times. In the all-to-all every number moves at most once each way, so a GPU never sends more than four tensors' worth however many GPUs there are. And its two rounds matter on slow links, where every round pays a fixed cost.
 
 The ring wins on what a GPU must face at once. After the swap a GPU holds a full [S]{.dS} by [S]{.dS} table for its heads: the whole table divided by [G]{.dG}, the same as gathering, where the ring divides by $\dG * \dG$. In this chapter's code, which stores its scores, that is the measured peak of {{< var c08.g8.swap.peak >}} GB against {{< var c08.g8.long.ring_peak >}} GB for the ring. With a tiled attention kernel inside each GPU the scores are not stored in either method, and the difference that remains is the per-token activations, which both methods divide by [G]{.dG}. And the swap cannot use more GPUs than there are heads: with {{< var c08.heads >}} heads, 8 GPUs leave each GPU exactly {{< var c08.g8.swap.heads_each >}}.
 
@@ -274,7 +274,7 @@ Time is where the measurement departs from what one would guess. The ring makes 
 
 The reason is not communication. It is the mask again. The gathered version scores a GPU's queries against the entire sequence in one strip and then blanks out the future. The ring meets the keys one block at a time, and `fold` never computes a block, or part of a block, that lies wholly in the future. Close to half of a causal table is future, so that is a great deal of work not done.
 
-The row for the ring with tokens in order makes the point from the other side. On 8 GPUs it takes {{< var c08.g8.long.order_ms >}} ms, against {{< var c08.g8.long.gather_ms >}} ms gathered. That is no coincidence. With tokens in order the last GPU skips nothing: over the whole trip it scores its queries against every key, which is exactly the gathered strip, cut into [G]{.dG} pieces. Same arithmetic, same time, which says that the ring's seven hops cost next to nothing here. Balancing then takes the busiest GPU from {{< var c08.g8.long.order_busiest >}} million scores to {{< var c08.g8.long.even_busiest >}} million, and the time falls by a factor of {{< var c08.g8.long.balance_gain >}}, almost exactly in step with the work.
+The row for the ring with tokens in order makes the point from the other side. On 8 GPUs it takes {{< var c08.g8.long.order_ms >}} ms, against {{< var c08.g8.long.gather_ms >}} ms gathered. That is no coincidence. With tokens in order the last GPU skips nothing: over the whole trip it scores its queries against every key, which is exactly the gathered strip, cut into [G]{.dG} pieces. Same arithmetic, same time, which says that the ring's seven hops cost next to nothing here. Balancing then takes the busiest GPU from {{< var c08.g8.long.order_busiest >}} million scores to {{< var c08.g8.long.even_busiest >}} million, and the time falls by a factor of {{< var c08.g8.long.balance_gain >}}, roughly in step with the work.
 
 The all-to-all rows sit close to the gathered ones in both memory and time, {{< var c08.g8.swap.ms >}} ms against {{< var c08.g8.swap.gather_ms >}} ms on 8 GPUs, for the same reason: each GPU computes a full-width share of the table and masks half of it.
 
@@ -284,11 +284,33 @@ Now the price, as plainly as the saving. The ring does not send less data than t
 
 - **The blocks must be large.** With short sequences or very many GPUs the blocks shrink, the fixed cost of each hop stops being hidden, and $\dG - 1$ hops of it add up. The check run at the top of the output above shows it: at {{< var c08.g8.check_tokens >}} tokens on 8 GPUs a block is {{< var c08.g8.check_block >}} tokens, and the ring takes {{< var c08.g8.check_ring_ms >}} ms where gathering takes {{< var c08.g8.check_gather_ms >}} ms.
 - **The links must be fast.** These hops ran over direct links inside one machine. Between machines they are slower, and a ring is only as fast as its slowest link.
-- **Training makes the trip twice.** Everything measured here is the forward pass. The backward pass needs the same $\dG - 1$ rounds in reverse: each block travels round again, collecting from every GPU the gradient that GPU's queries contribute to its keys and values, until it is back with its owner.
+- **Training makes the trip twice.** Everything measured so far is the forward pass. The backward pass sends every block round the ring again, and @sec-context-backward builds and measures that second trip.
 
 For a sequence that fits on one GPU, context parallelism is pure overhead. It earns its place when the sequence is the thing that does not fit. On a machine with a single GPU there is no ring to form, which the scripts report instead of failing. This is the {{< var spark.name >}}:
 
 {{< include _generated/out_c08_spark.html >}}
+
+## The way back {#sec-context-backward}
+
+Training needs gradients as well as outputs, and here ring attention has a debt to settle. An ordinary backward pass leans on what the forward pass stored. The forward trip stored almost nothing: each GPU kept three running numbers for every query and threw every block of scores away. That was the whole point of it.
+
+So the backward pass makes the trip again. Suppose the rest of the model has handed each GPU the gradient of the loss with respect to its own outputs. Three gradients are wanted from attention: one for the queries, which never left home, and one each for the keys and the values, which other GPUs used. Every block of keys and values therefore sets off round the ring a second time, and now it carries a companion of the same shape, the gradient of those keys and values, which starts at zero. At each stop a GPU does three things.
+
+- It computes the scores of its queries against the visiting block once more.
+- It turns them straight into finished weights. Going forward, the maximum and the sum had to be built up one block at a time. They are known now, so no running numbers are needed.
+- It works out two shares of gradient. The share that belongs to its own queries stays at home. The share that belongs to the visiting keys and values is added to the companion and travels on.
+
+After [G]{.dG} hops, one more than going forward, the block is back with its owner and its gradient is complete. The arithmetic of one stop is the function `fold_back` in the module, the mirror image of `fold`: a value receives the gradients of the queries that used it, in proportion to their weights, and a score is pushed up or down according to how much better than the query's average that key's value served the loss. The loop round it is short.
+
+{{< include _generated/code_c08_backward.html >}}
+
+One line of that loop differs in kind from the forward loop. Going forward, a block could be sent on before it was used, because using it did not change it. Going back, the companion gradient changes at every stop, so the block cannot leave until the computing is done. This simple version therefore waits for every hop. A more careful one would send the keys and values ahead as before and let only the gradients trail one step behind.
+
+{{< include _generated/out_c08_backward_g8.html >}}
+
+The first lines are the check. On a sequence of {{< var c08.g8.back.check_tokens >}} tokens, short enough to rebuild in one place, PyTorch works out the gradients of ordinary attention by itself, and the ring's gradients differ from them by at most `{{< var c08.g8.back.error >}}` of the largest gradient. That is the rounding of 32-bit arithmetic again.
+
+Then the long sequence. On 8 GPUs the forward trip over {{< var c08.long >}} tokens takes {{< var c08.g8.back.forward_ms >}} ms and the backward trip {{< var c08.g8.back.backward_ms >}} ms, {{< var c08.g8.back.ratio >}} times as long. That is the expected direction. At each stop the way forward performs two large multiplications, queries by keys and weights by values. The way back performs five: the scores again, and then one each for the gradient of the values, of the scores, of the queries and of the keys. And none of its hops is hidden behind computing. Its peak is {{< var c08.g8.back.peak >}} GB, {{< var c08.g8.back.peak_ratio >}} times the forward peak, because two blocks of that size are alive at once: the weights, and the gradient with respect to each score. So one attention layer costs a training step about {{< var c08.g8.back.both_ms >}} ms here, and the memory to plan for is the backward peak, not the forward one. Both are still shares of a table that one GPU could not hold at all.
 
 ## Check yourself
 
@@ -316,5 +338,5 @@ It sends as much as an all-gather and more than the all-to-all swap. Every block
 - Context parallelism gives each GPU S / G tokens for the whole model, and everything except attention then runs with no communication. Gathering every key onto every GPU divides the scores on a GPU by G. Passing keys and values round a ring, one block per step, divides them by G * G.
 - The online softmax keeps a running maximum, a running sum and running weighted values, and folds in one block at a time. The result is exactly ordinary attention, not an approximation.
 - The causal mask gives late tokens more work than early ones. Handing each GPU tokens from both ends of the sequence balances it, and a ring is only as fast as its busiest GPU.
-- The ring sends as much data as the all-gather. It saves memory, not communication, and it pays off only when blocks are large enough to hide their own transfer.
+- The ring sends as much data as the all-gather. It saves memory, not communication, and it pays off only when blocks are large enough to hide their own transfer. Training makes the trip twice: going back, the scores are computed again and each block carries the gradient of its keys and values home.
 - Swapping the split from tokens to heads with an all-to-all sends far less, in two rounds, but leaves each GPU a full table for its heads and cannot use more GPUs than there are heads.

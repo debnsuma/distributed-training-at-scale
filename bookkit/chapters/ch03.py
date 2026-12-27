@@ -54,6 +54,16 @@ def _row(f: Fig, y: float, table: list, G: int, label: str, previous: list | Non
     return now
 
 
+def _legend(fig: Fig, entries: list, x: float = 92, y: float = 66) -> Fig:
+    """Name the lines of a chart in a corner that the lines leave empty, between grid lines."""
+    for i, (name, cls) in enumerate(entries):
+        yy = y + 20 * i
+        fig.o.append(f'<polyline points="{x:g},{yy:g} {x + 26:g},{yy:g}" class="f-series {cls}"/>')
+        fig.o.append(f'<circle cx="{x + 13:g}" cy="{yy:g}" r="4" class="f-dot {cls}"/>')
+        fig.text(x + 36, yy + 4, name, "f-tick strong")
+    return fig
+
+
 def _heads(f: Fig, y: float, G: int):
     for r in range(G):
         f.text(_gpu_x(r, G) + G * CW / 2, y, f"GPU {r}", "f-lbl small", "middle")
@@ -282,35 +292,45 @@ def figures(result) -> dict:
             ("Swap with both neighbours", "send right, receive from the left"),
             ("Add what arrived", "the running sum grows by one GPU")], loop=(2, 4)),
         "c03_tree": tree(shapes["gpus"]),
-        "c03_tree_vs_ring": charts.line_chart(
+        "c03_tree_vs_ring": _legend(charts.line_chart(
             "Time of the tree all-reduce divided by time of the ring",
             list(shapes["sizes"]),
             [("tree divided by ring", [t / r for t, r in zip(shapes["times"]["tree"],
                                                               shapes["times"]["ring"], strict=True)], "a"),
              ("break-even", [1.0] * len(shapes["sizes"]), "b")],
             "tree time / ring time", "size of the tensor", end_labels=False),
-        "c03_root_vs_ring": charts.line_chart(
+            [("tree time divided by ring time", "a"), ("the two are equal", "b")]),
+        "c03_root_vs_ring": _legend(charts.line_chart(
             "Two hand-built all-reduces as GPUs are added", [str(g) for g in COUNTS],
             [("through GPU 0", [ways[g]["through gpu0, by hand"]["ms"] for g in COUNTS], "a"),
              ("ring", [ways[g]["ring, by hand"]["ms"] for g in COUNTS], "b")],
-            "ms for one all-reduce of 256 MB", "GPUs", fmt="{:.0f}"),
+            "ms for one all-reduce of 256 MB", "GPUs", fmt="{:.0f}", end_labels=False),
+            [(f"through GPU 0: {_ms(ways[max(COUNTS)]['through gpu0, by hand']['ms'])} ms "
+              f"on {max(COUNTS)} GPUs", "a"),
+             (f"round a ring: {_ms(ways[max(COUNTS)]['ring, by hand']['ms'])} ms", "b")]),
         "c03_three": charts.bar_chart(
             f"The three collectives on a {top[-1]['mb']} MB tensor, {max(COUNTS)} GPUs",
             ["reduce-scatter", "all-gather", "the two together", "all-reduce"],
             [top[-1]["reduce_scatter"], top[-1]["all_gather"],
              top[-1]["reduce_scatter"] + top[-1]["all_gather"], top[-1]["all_reduce"]],
             "ms for one call", "collective", fmt="{:.1f}"),
-        "c03_rate": charts.line_chart(
+        "c03_rate": _legend(charts.line_chart(
             "How fast each GPU moves data during an all-reduce",
             [f"{row['mb']} MB" for row in top],
-            [(f"{max(COUNTS)} GPUs", [row["rate"] for row in top], "a")],
-            "GB per second sent by each GPU", "size of the tensor", unit="GB/s"),
-        "c03_gpus": charts.line_chart(
+            [(f"{max(COUNTS)} GPUs", [row["rate"] for row in top], "a"),
+             ("plain copy", [link] * len(top), "b")],
+            "GB per second sent by each GPU", "size of the tensor", unit="GB/s",
+            end_labels=False),
+            [(f"all-reduce on {max(COUNTS)} GPUs, up to {top[-1]['rate']:.0f} GB/s", "a"),
+             (f"a plain copy, {link:.0f} GB/s", "b")], x=280, y=226),
+        "c03_gpus": _legend(charts.line_chart(
             "All-reduce of 1 GB: measured, and predicted from the link speed",
             [str(g) for g in COUNTS],
             [("measured", [big[g]["all_reduce"] for g in COUNTS], "a"),
              ("predicted", [big[g]["ring_gb"] / link * 1000 for g in COUNTS], "b")],
             "ms for one all-reduce", "GPUs", end_labels=False),
+            [("measured", "a"), ("predicted from the ring formula and the copy speed", "b")],
+            y=224),
     }
 
 
@@ -409,9 +429,16 @@ def variables(result) -> dict:
             "small_ideal_us": f"{small['ring_gb'] / link * 1e6:.0f}",
         }
     shapes = result("a100", CH, "06_latency_or_bandwidth_g8")
+    tiny = [i for i, size in enumerate(shapes["sizes"].values()) if size < 2**20]
+
+    def quietest(times):
+        """Below 1 MB there is almost nothing to carry: the quietest of those sizes."""
+        return min(times[i] for i in tiny)
+
     for name, times in shapes["times"].items():
         key = name.replace("-", "_").replace(" ", "_")
-        v[f"shape_{key}"] = {"small_ms": f"{times[0]:.2f}", "big_ms": f"{times[-1]:.1f}"}
+        v[f"shape_{key}"] = {"small_ms": f"{quietest(times):.2f}", "big_ms": f"{times[-1]:.1f}",
+                             "small_worst_ms": f"{max(times[i] for i in tiny):.2f}"}
         if name in shapes["fits"]:
             fit = shapes["fits"][name]
             v[f"shape_{key}"] |= {"steps": fit["steps"], "tensors": f"{fit['tensors']:g}",
@@ -421,8 +448,13 @@ def variables(result) -> dict:
     v["latency_low"], v["latency_high"] = f"{min(lat):.0f}", f"{max(lat):.0f}"
     ring_t, tree_t = shapes["times"]["ring"], shapes["times"]["tree"]
     v["shape_small"], v["shape_big"] = list(shapes["sizes"])[0], list(shapes["sizes"])[-1]
-    v["tree_small_gain"] = f"{ring_t[0] / tree_t[0]:.0f}"
+    v["tree_small_gain"] = f"{quietest(ring_t) / quietest(tree_t):.1f}"
+    v["shape_tiny_last"] = list(shapes["sizes"])[tiny[-1]]
     v["tree_big_loss"] = f"{tree_t[-1] / ring_t[-1]:.1f}"
+    fits = shapes["fits"]
+    v["steps_ratio"] = f"{fits['ring']['steps'] / fits['tree']['steps']:.1f}"
+    rates = [f["gb_per_s"] for f in fits.values()]
+    v["fit_rate_low"], v["fit_rate_high"] = f"{min(rates):.0f}", f"{max(rates):.0f}"
     P = result("a100", "02-memory-wall", "01_bytes_per_parameter")["parameters"]
     rate = _timing(result, 8)["rows"][-1]["rate"]
     v["grad_ms"] = f"{2 * 7 / 8 * P * 4 / GB / rate * 1000:.0f}"

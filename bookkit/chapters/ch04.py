@@ -389,6 +389,8 @@ def variables(result) -> dict:
     for g in (1, top):  # how long 10 billion tokens take at the measured rate
         v[f"days_g{g}"] = f"{1e10 / rs[g]['mixed']['tokens_per_s'] / 86400:.1f}"
         v[f"rate_g{g}"] = f"{float(format(rs[g]['mixed']['tokens_per_s'], '.2g')):,.0f}"
+    # model.py: seven weight matrices and two norm scales in each layer, the embedding, the last norm
+    v["tensors"] = {"large": 22 * 7 + 1, "all": 22 * 9 + 2}
     v["state_gb"] = f"{rs[top]['gradient_bytes'] * 4 / GB:.1f}"
     keys = ("none", "end", "tensor", "layer", "ddp", "ddp_view")
     rows = dict(zip(keys, overlap["rows"].values(), strict=True))
@@ -402,7 +404,13 @@ def variables(result) -> dict:
     v["bsz"] = {f"b{r['batch']}": {
         "step": f"{r['step']:.0f}", "all_reduce": f"{r['all_reduce']:.0f}",
         "share": f"{r['share'] * 100:.0f}", "tokens_per_s": f"{r['tokens_per_s']:,.0f}",
-        "peak": f"{r['peak_gb']:.1f}"} for r in batch}
+        "peak": f"{r['peak_gb']:.1f}", "peak_backward": f"{r['peak_backward_gb']:.1f}",
+        "peak_update": f"{r['peak_update_gb']:.1f}"} for r in batch}
+    # The batches whose highest point is set by the optimizer step, not by the activations.
+    flat = [str(r["batch"]) for r in batch if r["peak_update_gb"] >= r["peak_backward_gb"]]
+    v["bsz"]["optimizer_bound"] = " and ".join(flat)
+    v["bsz"]["update_low"] = f"{min(r['peak_update_gb'] for r in batch):.1f}"
+    v["bsz"]["update_high"] = f"{max(r['peak_update_gb'] for r in batch):.1f}"
     v["bsz"]["gain"] = f"{batch[-1]['tokens_per_s'] / batch[0]['tokens_per_s']:.1f}"
     v["bsz"]["largest"] = batch[-1]["batch"]
     v["bsz"]["smallest"] = batch[0]["batch"]

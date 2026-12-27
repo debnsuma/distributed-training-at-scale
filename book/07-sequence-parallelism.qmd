@@ -182,11 +182,11 @@ The fourth script runs real training steps on the {{< var c07.params >}} billion
 
 {{< include _generated/out_c07_train_g8.html >}}
 
-**Memory.** The activations on each GPU fall from {{< var c07.g8.tp_act >}} GB to {{< var c07.g8.sp_act >}} GB, a saving of {{< var c07.g8.saved_pct >}} percent. The weights do not change.
+**Memory.** The activations on each GPU fall from {{< var c07.g8.tp_act >}} GB to {{< var c07.g8.sp_act >}} GB, a saving of {{< var c07.g8.saved_pct >}}%. The weights do not change.
 
 **Communication volume.** The two "sent by the blocks" figures are the same, {{< var c07.g8.tp_sent >}} GB from each GPU in one step. The script counts every collective and applies the ring arithmetic: {{< var c07.g8.sp_calls >}} collectives in a step in place of {{< var c07.g8.tp_calls >}}, each reduce-scatter and all-gather moving half of what an all-reduce moves. The one genuine addition is the last line of the second group, {{< var c07.g8.sp_shared_mb >}} MB for the gradients of the parameters that every GPU keeps whole.
 
-**Time inside collectives.** Equal volume does not mean equal time. With a wait placed around every collective, tensor parallelism spends about {{< var c07.g8.tp_coll_ms >}} ms of a step communicating and sequence parallelism about {{< var c07.g8.sp_coll_ms >}} ms: twice as many collectives means twice as many launches, each with a fixed overhead. For scale, at the {{< var a100.gpu_to_gpu >}} GB per second that @sec-cluster measured for a plain copy between two GPUs, {{< var c07.g8.tp_sent >}} GB would take about {{< var c07.g8.ideal_ms >}} ms.
+**Time inside collectives.** Equal volume does not mean equal time. With a wait placed around every collective, tensor parallelism spends about {{< var c07.g8.tp_coll_ms >}} ms of a step communicating and sequence parallelism about {{< var c07.g8.sp_coll_ms >}} ms. The script does not say why. The probable reason is the fixed cost that @sec-tensor measured for collectives of this size: each one has to be set up and coordinated among the GPUs before a byte moves, and there are now twice as many of them. For scale, at the {{< var a100.gpu_to_gpu >}} GB per second that @sec-cluster measured for a plain copy between two GPUs, {{< var c07.g8.tp_sent >}} GB would take about {{< var c07.g8.ideal_ms >}} ms.
 
 **Time for a whole step.** This line could have gone either way: more time communicating, but less work to do. On eight GPUs a step takes {{< var c07.g8.tp_ms >}} ms with tensor parallelism alone and {{< var c07.g8.sp_ms >}} ms with sequence parallelism, so the step is {{< var c07.g8.ms_gap >}} ms {{< var c07.g8.faster >}}.
 
@@ -233,7 +233,7 @@ Eight GPUs make the step {{< var c07.g8.speedup >}} times shorter, not eight tim
 
 Sequence parallelism has a clear edge, and the trace already showed it. It shares out the tensors *between* the split layers. Inside them, every GPU still works on every token, and one tensor in there behaves differently from all the others: the table of attention weights, of shape {{< var c07.t8.weights_shape >}} on eight GPUs, which has one entry for every *pair* of tokens. Double the sequence length and every other activation in this chapter doubles. That one quadruples. For long sequences it becomes the largest thing a GPU holds, and sequence parallelism, despite its name, leaves it whole. Cutting that table means splitting the sequence inside attention itself, which is a different method, the context parallelism of @sec-context.
 
-The other limit is the pair of gathered copies in each block. Together with the untouched tensors inside the split layers, they are why the saving on eight GPUs is {{< var c07.g8.saved_pct >}} percent and not seven eighths.
+The other limit is the pair of gathered copies in each block. Together with the untouched tensors inside the split layers, they are why the saving on eight GPUs is {{< var c07.g8.saved_pct >}}% and not seven eighths.
 
 Within those limits there is little to weigh. Sequence parallelism is built from tensor parallelism's own all-reduces, so it cannot be used without it. Given tensor parallelism, it moves the same data, removes duplicated work, and takes a growing share off the activations, for the price of one small all-reduce of gradients in each step. That is why it is normally switched on wherever tensor parallelism is used.
 

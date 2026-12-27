@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from bookkit import charts
-from bookkit.figures import flow
 from bookkit.svg import Fig
 
 CH = "12-combining-parallelism"
@@ -64,9 +63,9 @@ def cuts() -> Fig:
         model_block(f, x + 30 * k, y - 16 * k, w, h, hot=(0, 0) if k == 0 else None)
     f.text(x + w / 2, y + h + 20, "D", "f-dim dD", "middle")
     f.text(x - 10, y + h / 2 + 5, "L", "f-dim dL", "end")
-    f.text(x + 30 + w + 6, y + 4, "B / 2", "f-dim dB")
+    f.text(x + 30 + w + 8, y + 4, "B / 2", "f-dim dB")
     # pipeline: cut across the layers
-    x = 400
+    x = 424
     f.text(x - 14, 30, "pipeline", "f-lbl head")
     f.text(x - 14, 50, "each GPU holds", "f-lbl small mute")
     f.text(x - 14, 67, "some of the layers", "f-lbl small mute")
@@ -74,7 +73,7 @@ def cuts() -> Fig:
     f.text(x + w / 2, y + h + 20, "D", "f-dim dD", "middle")
     f.text(x - 10, y + h / 4 + 5, "L / 2", "f-dim dL", "end")
     # tensor: cut across the width
-    x = 578
+    x = 596
     f.text(x - 14, 30, "tensor", "f-lbl head")
     f.text(x - 14, 50, "each GPU holds a", "f-lbl small mute")
     f.text(x - 14, 67, "slice of every layer", "f-lbl small mute")
@@ -85,6 +84,58 @@ def cuts() -> Fig:
            "dimension,", "f-lbl small mute")
     f.text(20, 308, "so the cuts can be made at the same time: 2 copies * 2 stages * 2 slices "
            "is 8 pieces.", "f-lbl small mute")
+    return f
+
+
+# Two flows of numbered steps: one beside the code of a training step, one for the recipe.
+
+STEP_BOXES = [
+    ("Forward, down the pipe", ["for each microbatch: receive an activation,",
+                                "run my layers (their slices all-reduce),",
+                                "send the result to the next stage"]),
+    ("Loss, on the last stage", ["no stage after me: compare the scores",
+                                 "with the targets and keep this",
+                                 "microbatch's share of the loss"]),
+    ("Backward, up the pipe", ["for each microbatch: receive a gradient,",
+                               "run my layers backwards,",
+                               "send the gradient of my input back"]),
+    ("Average the copies", ["one all-reduce for each tensor, with the",
+                            "GPUs that hold the same piece in the",
+                            "other copies, then divide by DP"]),
+]
+
+
+def step_flow() -> Fig:
+    """The four things `gradients` does, tall enough to stand beside its listing."""
+    bw, bh, gap, x = 300, 104, 30, 60
+    f = Fig(410, 24 + len(STEP_BOXES) * (bh + gap), "One training step on one GPU of a combined layout")
+    for i, (title, lines) in enumerate(STEP_BOXES):
+        y = 16 + i * (bh + gap)
+        with f.step(i + 1):
+            f.rect(x, y, bw, bh, "f-box")
+            f.text(x + bw / 2, y + 28, title, "f-lbl head", "middle")
+            for k, line in enumerate(lines):
+                f.text(x + bw / 2, y + 52 + 18 * k, line, "f-lbl small mute", "middle")
+            f.badge(x - 28, y + bh / 2, i + 1)
+        if i < len(STEP_BOXES) - 1:
+            f.wire([(x + bw / 2, y + bh), (x + bw / 2, y + bh + gap - 1)])
+    return f
+
+
+def recipe() -> Fig:
+    """The three steps of choosing a layout, left to right, at the type size of the other figures."""
+    steps = [("Fit one step in memory", "raise PP * TP until it does", "by arithmetic"),
+             ("Reach the batch you want", "DP copies, each with its share", "by arithmetic"),
+             ("Tune for speed", "estimate, try the best few", "by measurement")]
+    bw, bh, gap, x0, y = 200, 70, 46, 14, 44
+    f = Fig(720, 150, "Choosing a layout in three steps")
+    for i, (title, sub, how) in enumerate(steps):
+        x = x0 + i * (bw + gap)
+        f.badge(x + 10, y - 20, i + 1)
+        f.text(x + 28, y - 15, how, "f-lbl small mute")
+        f.box(x, y, bw, bh, title, sub)
+        if i < len(steps) - 1:
+            f.wire([(x + bw, y + bh / 2), (x + bw + gap - 1, y + bh / 2)])
     return f
 
 
@@ -272,15 +323,8 @@ def figures(result) -> dict:
     return {
         "c12_cuts": cuts(),
         "c12_cube": cube(),
-        "c12_step_flow": flow("One training step on one GPU of a combined layout", [
-            ("Forward, down the pipe", "receive, run my layers, send on"),
-            ("Loss, on the last stage", "one microbatch's share of it"),
-            ("Backward, up the pipe", "receive a gradient, send one back"),
-            ("Average the copies", "one all-reduce per tensor")]),
-        "c12_recipe": flow("Choosing a layout in three steps", [
-            ("Fit one step in memory", "raise PP * TP until it does"),
-            ("Reach the batch you want", "DP copies, each with its share"),
-            ("Tune for speed", "estimate, then measure the best few")]),
+        "c12_step_flow": step_flow(),
+        "c12_recipe": recipe(),
         "c12_speed_small": speed_chart(runs[SMALL], "Speed of each layout, model that fits on one GPU"),
         "c12_speed_large": speed_chart(runs[LARGE], "Speed of each layout, model too large for one GPU"),
         "c12_time_small": time_rows(runs[SMALL]),
@@ -302,7 +346,7 @@ PANELS = {
                  {1: ["for i in range(M)", "x = ids[i]", "receive((*ids", "functional_call",
                       "send(out.detach()"],
                   2: ["after is None:  # last stage", "scores = ", "F_.cross_entropy"],
-                  3: ["for _ in range(M)", "kept.pop(0)", "arrived = ", "out.backward",
+                  3: ["for _ in range(M)", "kept.pop(0)", "arrived = receive", "out.backward",
                       "send(x.grad"],
                   4: ["dp_group is not None", "for p in model.parameters()", "all_reduce(p.grad"]},
                  "code-wide"),
@@ -324,6 +368,7 @@ OUTPUTS = {
                   RUN8 + f"{DIR}/03_layouts.py"),
     "c12_choose": ("a100", CH, "04_choose"),
     "c12_micro": ("a100", CH, "05_microbatch_size", None, RUN8 + f"{DIR}/05_microbatch_size.py"),
+    "c12_busy": ("a100", CH, "06_busy_host", None, RUN8 + f"{DIR}/06_busy_host.py"),
 }
 
 
@@ -331,7 +376,9 @@ def variables(result) -> dict:
     runs, plans = by_name(result)
     same = result("a100", CH, "02_same_gradient")
     choose = result("a100", CH, "04_choose")
+    layouts3 = result("a100", CH, "03_layouts")
     v: dict = {"machine": {k: f"{val:g}" for k, val in choose["machine"].items()},
+               "warmup": layouts3["warmup"], "steps": layouts3["steps"],
                "layouts": len(result("a100", CH, "01_rank_layout")["layouts"]),
                "same_gap": f"{max(r['gap'] for r in same['rows']):.0e}",
                "same_largest": f"{same['largest']:.3f}",
@@ -360,6 +407,11 @@ def variables(result) -> dict:
              "est_error": f"{100 * max(abs(r['estimate'] / r['peak'] - 1) for r in fit):.0f}",
              "time_low": f"{min(r['step_ms'] / (est[key(r['layout'])]['seconds'] * 1000) for r in fit):.1f}",
              "time_high": f"{max(r['step_ms'] / (est[key(r['layout'])]['seconds'] * 1000) for r in fit):.1f}"}
+        by_messages = sorted(fit, key=lambda r: sum(r["calls"].values()))
+        for word, r in (("least", by_messages[0]), ("most", by_messages[-1])):
+            e[f"stopwatch_{word}"] = f"{100 * (r['stopwatch_step_ms'] / r['step_ms'] - 1):.0f}"
+        # how far apart the timed steps of one layout lie, as a share of the middle one
+        e["spread"] = f"{100 * max((r['steps_ms'][-1] - r['steps_ms'][0]) / r['step_ms'] for r in fit):.0f}"
         order_est = [key(r["layout"]) for r in plans[name] if r["fits"]]
         order_real = [key(r["layout"]) for r in ranked]
         e["top3_shared"] = len(set(order_est[:3]) & set(order_real[:3]))
@@ -415,5 +467,60 @@ def variables(result) -> dict:
         e["best_size"] = best["micro"]
         e["best_ms"] = f"{best['step_ms']:.0f}"
         e["gain"] = f"{rows[0]['step_ms'] / best['step_ms']:.1f}"
+    # The best any layout with a pipe reaches at some microbatch size, against the first table.
+    rows5 = result("a100", CH, "05_microbatch_size")["rows"]
+    table = {key(r["layout"]): r["step_ms"] for r in runs[SMALL]["rows"] if r["fits"]}
+    tuned = min(rows5, key=lambda r: r["step_ms"])
+    words = {1: "one sequence", 2: "two sequences", 4: "four sequences"}
+    ordinal = {1: "first", 2: "second", 3: "third", 4: "fourth", 5: "fifth", 6: "sixth",
+               7: "seventh", 8: "eighth", 9: "ninth", 10: "tenth"}
+
+    def place(name, ms):  # where a time would stand among the rows of the first table
+        return 1 + sum(1 for k, other in table.items() if k != name and other < ms)
+
+    pure_ms = table["8 * 1 * 1"]
+    if tuned["step_ms"] > pure_ms:
+        verdict = (f"None of the tuned layouts catches plain data parallelism at {pure_ms:.0f} ms: "
+                   f"the best is {key(tuned['layout'])} with {words[tuned['micro']]} in a "
+                   f"microbatch, at {tuned['step_ms']:.0f} ms.")
+    else:
+        verdict = (f"The best of the tuned layouts, {key(tuned['layout'])} with "
+                   f"{words[tuned['micro']]} in a microbatch, takes {tuned['step_ms']:.0f} ms and "
+                   f"passes plain data parallelism at {pure_ms:.0f} ms.")
+    moves = []
+    for name in {key(r["layout"]) for r in rows5}:
+        best5 = min((r for r in rows5 if key(r["layout"]) == name), key=lambda r: r["step_ms"])
+        moves.append((place(name, table[name]) - place(name, best5["step_ms"]), name, best5))
+    gain, name, best5 = max(moves, key=lambda t: t[0])
+    if gain > 0:
+        verdict += (f" But the order behind it changes. With {words[best5['micro']]} in a "
+                    f"microbatch, {name} would stand {ordinal[place(name, best5['step_ms'])]} "
+                    f"among the {len(table)} rows of the first table, where it stood "
+                    f"{ordinal[place(name, table[name])]}.")
+    micro["verdict"] = verdict
     v["micro"] = micro
+    # The rows of script 05 with one sequence in a microbatch repeat four rows of script 03.
+    pairs = [(key(r["layout"]), table[key(r["layout"])], r["step_ms"]) for r in rows5 if r["micro"] == 1]
+    worst = max(pairs, key=lambda t: abs(t[2] / t[1] - 1))
+    gap = 100 * abs(worst[2] / worst[1] - 1)
+    spreads = [(100 * (r["steps_ms"][-1] - r["steps_ms"][0]) / r["step_ms"], r, tag)
+               for tag, name in (("the model that fits", SMALL), ("the larger model", LARGE))
+               for r in runs[name]["rows"] if r["fits"]]
+    calm, wild = min(spreads, key=lambda t: t[0]), max(spreads, key=lambda t: t[0])
+    v["repeat"] = {"sentence": (
+        f"The two runs agree to within {gap:.0f}%: the largest difference is for {worst[0]}, "
+        f"{worst[1]:.0f} ms in one run and {worst[2]:.0f} ms in the other. Inside a single run "
+        f"the steadiest row is {key(calm[1]['layout'])} for {calm[2]}, whose {layouts3['steps']} "
+        f"timed steps lie within {calm[0]:.1f}% of each other, and the least steady is "
+        f"{key(wild[1]['layout'])} for {wild[2]}, whose steps range from "
+        f"{wild[1]['steps_ms'][0]:.0f} to {wild[1]['steps_ms'][-1]:.0f} ms.")}
+    host = result("a100", CH, "06_busy_host")
+    v["busy"] = {"cores": host["cores"]}
+    for r in host["rows"]:
+        ratio = r["busy_ms"] / r["quiet_ms"]
+        v["busy"]["l" + "".join(str(n) for n in r["layout"])] = {
+            "quiet": f"{r['quiet_ms']:.0f}", "busy": f"{r['busy_ms']:.0f}", "times": f"{ratio:.1f}",
+            "messages": f"{r['messages']:,}",
+            "change": f"{100 * (ratio - 1):.0f}% longer" if ratio >= 1.005
+            else "no longer" if ratio > 0.995 else f"{100 * (1 - ratio):.0f}% less"}
     return {"c12": v}

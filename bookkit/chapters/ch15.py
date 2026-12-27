@@ -55,7 +55,7 @@ def stages() -> Fig:
     """The road a token travels from a file to the model, and what this chapter does at each stop."""
     f = Fig(720, 250, "The path of a batch from a file on disk to the model on the GPU")
     boxes = [("file on disk", "text or tokens"), ("worker processes", "read, tokenise, stack"),
-             ("pinned memory", "the batch, ready"), ("GPU", "the model consumes it")]
+             ("pinned memory", "the batch, ready"), ("GPU", "the model trains")]
     w, gap, x0, y = 150, 30, 15, 70
     for i, (title, sub) in enumerate(boxes):
         x = x0 + i * (w + gap)
@@ -159,9 +159,10 @@ def deal_frame(step: int, tiny: dict) -> Fig:
     return f
 
 
-def lines(label, xlabels, series, refs, ylabel, xlabel, fmt="{:.1f}") -> Fig:
+def lines(label, xlabels, series, refs, ylabel, xlabel, fmt="{:.1f}", notes=()) -> Fig:
     """A line chart with dashed reference levels. series: (name, values, 'a' or 'b');
-    refs: (name, value). The legend is drawn under the chart, where no line can reach."""
+    refs: (name, value); notes: lines of legend with no mark of their own. The legend is
+    drawn under the chart, where no line can reach."""
     f = Fig(600, 360 + 0 * len(refs), label)
     top = charts.nice_max(max([max(v) for _, v, _ in series] + [v for _, v in refs]))
     x0, x1, y0, y1 = 66, 576, 250, 34
@@ -194,6 +195,9 @@ def lines(label, xlabels, series, refs, ylabel, xlabel, fmt="{:.1f}") -> Fig:
         f.o.append(f'<line x1="{x0}" y1="{y}" x2="{x0 + 28}" y2="{y}" class="f-series {cls}"/>')
         f.text(x0 + 36, y + 4, f"{name}: up to {fmt.format(max(values))}", "f-tick strong")
         y += 18
+    for note in notes:
+        f.text(x0 + 36, y + 4, note, "f-tick strong")
+        y += 18
     f.h = y + 2
     return f
 
@@ -210,17 +214,20 @@ def wait_bars(run: dict) -> Fig:
     y = 30
     for name, r in rows:
         f.text(16, y + 15, name, "f-lbl small")
-        a, b, c = (w * r[k] / longest for k in ("wait_ms", "sync_ms", "compute_ms"))
-        f.rect(x0, y, a, 20, "f-cell hot")
-        f.rect(x0 + a, y, b, 20, "f-cell cached")
-        f.rect(x0 + a + b, y, c, 20, "f-cell")
-        outline(f, x0, y, a + b + c, 20)
-        f.text(x0 + w + 12, y + 15, f"{total(r):.1f} ms: {r['wait_ms']:.1f} + {r['sync_ms']:.1f} "
-               f"+ {r['compute_ms']:.1f}", "f-tick strong")
+        held = min(r.get("stalled_ms", 0.0), r["sync_ms"])  # standing in the all-reduce
+        parts = (r["wait_ms"], held, r["sync_ms"] - held, r["compute_ms"])
+        x = x0
+        for ms, cls in zip(parts, ("f-cell hot", "f-cell cached", "f-cell waste", "f-cell"), strict=True):
+            f.rect(x, y, w * ms / longest, 20, cls)
+            x += w * ms / longest
+        outline(f, x0, y, x - x0, 20)
+        f.text(x0 + w + 12, y + 15, f"{total(r):.1f} ms: " + " + ".join(f"{ms:.1f}" for ms in parts),
+               "f-tick strong")
         y += 30
-    f.swatch(x0, y + 18, "f-cell hot", "waiting for the batch")
-    f.swatch(x0 + 190, y + 18, "f-cell cached", "all-reduce")
-    f.swatch(x0 + 300, y + 18, "f-cell", "forward, backward, update")
+    f.swatch(16, y + 18, "f-cell hot", "waiting for its own batch")
+    f.swatch(206, y + 18, "f-cell cached", "waiting for another rank's")
+    f.swatch(400, y + 18, "f-cell waste", "the all-reduce itself")
+    f.swatch(560, y + 18, "f-cell", "computing")
     return f
 
 
@@ -254,12 +261,13 @@ def figures(result) -> dict:
             f"Tokens per second on {top['gpus']} GPUs against the workers of each rank",
             [str(w) for w in WORKERS],
             [("tokenising text", [text_row(top, w)["tokens_per_s"] / 1e6 for w in WORKERS], "b")],
-            [("batch already on the GPU", small_rows[READY]["tokens_per_s"] / 1e6),
-             ("token file, no workers", small_rows[FILE]["tokens_per_s"] / 1e6)],
-            "million tokens per second", "worker processes for each rank"),
+            [("the demand, batch already on the GPU", small_rows[READY]["tokens_per_s"] / 1e6)],
+            "million tokens per second", "worker processes for each rank",
+            notes=[f"token file, no workers: {small_rows[FILE]['tokens_per_s'] / 1e6:.1f}, "
+                   "too close to the dashed line to draw apart"]),
         "c15_wait": wait_bars(top),
         "c15_scaling": lines(
-            "Tokens per second against the number of GPUs, for three ways of feeding them",
+            "Tokens per second against the number of GPUs, for two ways of feeding them",
             [str(g) for g in COUNTS],
             [("token file, no workers", [fs[g]["small"]["rows"][FILE]["tokens_per_s"] / 1e6
                                          for g in COUNTS], "a"),
@@ -327,7 +335,7 @@ def variables(result) -> dict:
     G = top["gpus"]
     v: dict = {
         "gpus": G, "batch": top["batch"], "tokens": top["tokens"], "cores": top["cores"],
-        "cores_per_gpu": top["cores"] // G,
+        "cores_per_gpu": top["cores"] // G, "spark_cores": result("spark", CH, "03_supply")["cores"],
         "step_tokens": f"{G * top['batch'] * top['tokens']:,}",
         "rank_tokens": f"{top['batch'] * top['tokens']:,}",
     }
@@ -392,6 +400,9 @@ def variables(result) -> dict:
         "chapter1": f"{link:.0f}",
         "tok_share_pct": f"{100 * tok['ways']['ordinary memory']['arrived_ms'] / total(one['small']['rows'][READY]):.1f}",
     }
+    spark_big = result("spark", CH, "04_copy")["payloads"]["batch of images"]["ways"]
+    v["copy"]["spark_ordinary"] = f"{spark_big['ordinary memory']['gb_per_s']:.0f}"
+    v["copy"]["spark_pinned"] = f"{spark_big['pinned memory']['gb_per_s']:.0f}"
     rates = [val for row in copy["sockets"] for k, val in row.items() if k.startswith("gpu")]
     v["copy"]["numa_spread"] = f"{100 * (max(rates) - min(rates)) / max(rates):.0f}" if rates else "0"
     for row in copy["sockets"]:
@@ -410,6 +421,7 @@ def variables(result) -> dict:
             "file_wait_ms": f"{rows[FILE]['wait_ms']:.1f}",
             "ready_step": f"{total(rows[READY]):.1f}",
             "ready_sync": f"{rows[READY]['sync_ms']:.1f}",
+            "ready_held": f"{rows[READY].get('stalled_ms', 0.0):.1f}",
             "ready_compute": f"{rows[READY]['compute_ms']:.1f}",
             "enough": enough(run), "best": best_text(run),
             "best_rate": million(text_row(run, best_text(run))["tokens_per_s"]),
@@ -421,7 +433,9 @@ def variables(result) -> dict:
             entry[f"w{w}"] = {"rate": million(r["tokens_per_s"]), "wait": f"{100 * share(r):.0f}",
                               "wait_ms": f"{r['wait_ms']:.1f}", "sync_ms": f"{r['sync_ms']:.1f}",
                               "compute_ms": f"{r['compute_ms']:.1f}", "total_ms": f"{total(r):.1f}",
-                              "stalled": f"{100 * (r['wait_ms'] + r['sync_ms'] - rows[READY]['sync_ms']) / total(r):.0f}",
+                              "held_ms": f"{r.get('stalled_ms', 0.0):.1f}",
+                              "reduce_ms": f"{r['sync_ms'] - r.get('stalled_ms', 0.0):.1f}",
+                              "stalled": f"{100 * (r['wait_ms'] + r.get('stalled_ms', 0.0)) / total(r):.0f}",
                               "pct": f"{100 * r['tokens_per_s'] / rows[READY]['tokens_per_s']:.0f}",
                               "file_pct": f"{100 * r['tokens_per_s'] / rows[FILE]['tokens_per_s']:.0f}"}
         v[f"g{g}"] = entry

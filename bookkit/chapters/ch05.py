@@ -171,7 +171,6 @@ def _f(mode_rows: list, key: str) -> dict:
 def figures(result) -> dict:
     g2, g8 = (result("a100", CH, f"03_zero_stages_g{g}")["rows"][:4] for g in (2, 8))
     P = result("a100", CH, "03_zero_stages_g8")["parameters"]
-    c8 = result("a100", CH, "02_collectives_g8")
     p2, p8 = (_f(result("a100", CH, f"05_fsdp_g{g}")["rows"], "peak") for g in (2, 8))
     return {
         "c05_waste": waste(),
@@ -183,8 +182,7 @@ def figures(result) -> dict:
             ("Release the weights", "back to one share"),
             ("Gather them again", "the backward pass needs them"),
             ("Run the unit backward", "a whole gradient, from this batch"),
-            ("Reduce-scatter the gradient", "keep one share of the sum"),
-            ("Update its own share", "Adam on 1/G of the unit")]),
+            ("Reduce-scatter the gradient", "keep one share of the sum")]),
         "c05_memory": charts.line_chart(
             "Bytes per parameter held by one GPU, measured", SHORT,
             [("2 GPUs", [r["held"] / P for r in g2], "a"),
@@ -195,11 +193,6 @@ def figures(result) -> dict:
             "Time of one training step under each stage on 8 GPUs, measured", SHORT,
             [r["step_ms"] for r in g8], "milliseconds per step, 8 GPUs", "what is shared out",
             fmt="{:.1f}"),
-        "c05_collective_ms": charts.bar_chart(
-            "Time of each collective on 1 GB with 8 GPUs",
-            ["all-reduce", "reduce-scatter", "all-gather"],
-            [c8["ms"][k] for k in ("all-reduce", "reduce-scatter", "all-gather")],
-            "milliseconds", "collective on a 1 GB vector, 8 GPUs", fmt="{:.1f}"),
         "c05_fsdp_memory": charts.bar_chart(
             "Peak memory on one GPU: data parallelism against FSDP",
             ["DP, 2 GPUs", "FSDP, 2 GPUs", "DP, 8 GPUs", "FSDP, 8 GPUs"],
@@ -214,14 +207,13 @@ def animations(result) -> dict:
 
 PANELS = {
     "c05_step": ("c05_step", f"{D}/zero.py",
-                 ("# Forward, one unit at a time.", "fetch what the others updated"),
+                 ("# Forward, one unit at a time.", "return loss.detach()"),
                  {1: ["gather(i, then=i + 1)"],
                   2: ["x = x.detach()", "out = u.module(x)", "tape.append"],
                   3: ["u.release()"],
                   4: ["gather(i, then=i - 1)"],
                   5: ["loss.backward()", "out.backward(upstream)", "u.take_gradient()"],
-                  6: ["reduce_scatter(u.g"],
-                  7: ["adam_update("]},
+                  6: ["reduce_scatter(u.g"]},
                  "code-wide"),
 }
 
@@ -229,6 +221,7 @@ LISTINGS = {
     "c05_bytes": (f"{D}/zero.py", "bytes_per_parameter"),
     "c05_adam": (f"{D}/zero.py", "adam_update"),
     "c05_unit": (f"{D}/zero.py", ("def release(self)", "self.flat.numel() * 4)")),
+    "c05_update": (f"{D}/zero.py", "update"),
     "c05_gather": (f"{D}/zero.py", ("pending = {}", "work.wait()")),
     "c05_fsdp": (f"{D}/05_fsdp.py", "wrap"),
 }
@@ -268,6 +261,7 @@ def variables(result) -> dict:
         z = result("a100", CH, f"03_zero_stages_g{g}")
         rows, P = z["rows"], z["parameters"]
         dp, s2, s3, again = rows[0], rows[2], rows[3], rows[4]
+        dp_ms = min(dp["step_ms"], again["step_ms"])
         entry = {
             **{f"s{r['stage']}": {
                 "held": f"{r['held'] / GB:.2f}", "per": f"{r['held'] / P:.2f}",
@@ -280,7 +274,11 @@ def variables(result) -> dict:
             "peak_ratio": f"{dp['peak'] / s3['peak']:.1f}",
             "activations": f"{(s2['peak'] - s2['held']) / GB:.1f}",
             "s3_minus_s2": f"{s3['step_ms'] - s2['step_ms']:.1f}",
-            "dp_minus_s2": f"{dp['step_ms'] - s2['step_ms']:.1f}",
+            # Against the faster of the two data-parallel runs, to be fair to it.
+            "dp_ms": f"{dp_ms:.1f}", "again_ms": f"{again['step_ms']:.1f}",
+            "dp_minus_s2": f"{dp_ms - s2['step_ms']:.1f}",
+            "dp_minus_s1": f"{dp_ms - rows[1]['step_ms']:.1f}",
+            "s3_percent": f"{(s3['step_ms'] - s2['step_ms']) / s3['step_ms'] * 100:.0f}",
         }
         c = result("a100", CH, f"02_collectives_g{g}")
         ms = c["ms"]

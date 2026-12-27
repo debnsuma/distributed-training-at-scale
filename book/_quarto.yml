@@ -7,6 +7,7 @@ book:
   subtitle: "How large models are trained across many GPUs, with code you can run"
   author: "Suman Debnath"
   repo-url: https://github.com/debnsuma/distributed-training-at-scale
+  repo-subdir: book
   repo-actions: [source, issue]
   page-navigation: true
   sidebar:

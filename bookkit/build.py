@@ -54,9 +54,22 @@ def variables() -> dict:
             "host_to_gpu": f"{bw['host_to_gpu']:.0f}", "gpu_to_host": f"{bw['gpu_to_host']:.0f}",
             "fp32": f"{cr['fp32_tflops']:.0f}", "bf16": f"{cr['bf16_tflops']:.0f}",
             "bf16_gain": f"{cr['bf16_tflops'] / cr['fp32_tflops']:.0f}",
+            "matrix_n": f"{cr['n']:,}", "matrix_ops": f"{2 * cr['n'] ** 3 / 1e12:.1f}",
             "act": {f"t{r['tokens']}": {"fp32": gb(r["fp32"]), "bf16": gb(r["bf16"]),
                                         "diff": f"{(r['bf16'] - r['fp32']) / GB:+.1f}"}
                     for r in act["rows"]},
+        }
+        first, last = act["rows"][0], act["rows"][-1]
+        tokens = last["tokens"] - first["tokens"]
+        slope32, slope16 = ((last[k] - first[k]) / tokens for k in ("fp32", "bf16"))
+        entry["act"] |= {
+            # the 16-bit line: what each extra token costs beside 32-bit, and what is left
+            # when the tokens are taken away (the 16-bit copies of the weights)
+            "per_token_share": f"{slope16 / slope32 * 100:.0f}",
+            "fixed16": gb(first["bf16"] - slope16 * first["tokens"]),
+            "shortest": f"{first['tokens']:,}", "longest": f"{last['tokens']:,}",
+            "shortest_extra": gb(first["bf16"] - first["fp32"]),
+            "longest_saved": gb(last["fp32"] - last["bf16"]),
         }
         if bw["gpu_to_gpu"]:
             pairs = [x for row in bw["matrix"] for x in row if x is not None]
@@ -73,12 +86,24 @@ def variables() -> dict:
     count = result(PRIMARY, "02-memory-wall", "01_bytes_per_parameter")
     step = result(PRIMARY, "02-memory-wall", "02_measure_step")
     P = count["parameters"]
+    cfg = count["config"]
     held = {(r["step"], r["phase"]): r for r in step["rows"]}
+    MB = 2**20
+    matrices = 3 * cfg["layers"]  # the feed-forward matrices, the only ones not a whole block
+    matrix_mb = cfg["width"] * cfg["mlp"] * 4 / MB
+    spare_mb = (step["weights"] - P * 4) / MB
+    forward_top = held[(step["peak_step"], "forward")]["held"]
+    scores = step["batch"] * step["tokens"] * cfg["vocab"] * 4  # the model's output, 32-bit
     v["model"] = {
         "parameters": f"{P:,}", "billions": f"{P / 1e9:.2f}",
         **{k: f"{val:,}" for k, val in count["config"].items()},
         "weights_gb": gb(P * 4), "gradients_gb": gb(P * 4), "optimizer_gb": gb(P * 8),
         "train_gb": gb(P * 16),
+        "embedding_m": f"{cfg['vocab'] * cfg['width'] / 1e6:.0f}",
+        "layer_m": f"{(4 * cfg['width'] ** 2 + 3 * cfg['width'] * cfg['mlp'] + 2 * cfg['width']) / 1e6:.0f}",
+        "ff_share": f"{3 * cfg['width'] * cfg['mlp'] / (4 * cfg['width'] ** 2 + 3 * cfg['width'] * cfg['mlp']) * 100:.0f}",
+        "copy16_gb": gb(P * 2),
+        "sgd_gb": gb(P * 8), "momentum_gb": gb(P * 12),
     }
     v["step"] = {
         "batch": step["batch"], "tokens": f"{step['tokens']:,}",
@@ -90,6 +115,17 @@ def variables() -> dict:
         **{f"s{s}_{p.split()[0]}": gb(held[(s, p)]["held"])
            for s in (1, 2) for p in ("forward", "backward", "optimizer step", "clearing gradients")},
         "times_weights": f"{step['peak'] / step['weights']:.1f}",
+        "floor": gb(held[(1, "clearing gradients")]["held"]),
+        "floor_times": f"{held[(1, 'clearing gradients')]['held'] / step['weights']:.0f}",
+        "weights_spare_mb": f"{spare_mb:.0f}", "ff_matrices": matrices,
+        "ff_matrix_mb": f"{matrix_mb:.0f}", "ff_block_mb": f"{matrix_mb + spare_mb / matrices:.0f}",
+        "ff_spare_mb": f"{spare_mb / matrices:.0f}",
+        "peak_over_forward": gb(step["peak"] - forward_top, 2),
+        "scores_gb": gb(scores, 2),
+        "peak_over_scores": f"{(step['peak'] - forward_top) / scores:.1f}",
+        "per_token_mb": f"{step['activations'] / (step['batch'] * step['tokens']) / MB:.1f}",
+        "batch_tokens": f"{step['batch'] * step['tokens']:,}",
+        "reserved": gb(step["reserved"]), "end_held": gb(step["rows"][-1]["held"]),
     }
     v["a100"]["grad_send_ms"] = f"{P * 4 / GB / v['a100'].pop('raw_gpu_to_gpu') * 1000:.0f}"
     v["models"] = {f"m{i}": {"name": r["model"], "weights": f"{r['weights_gb']:,.0f}",
@@ -141,27 +177,42 @@ def build_figures() -> dict[str, Fig]:
             "80 GB GPUs needed to hold the training state",
             [r["model"].replace("this chapter's model", "1.2B") for r in count["models"]],
             [r["cards"] for r in count["models"]], "80 GB GPUs", "model size", fmt="{:.1f}"),
-        "activations": charts.line_chart(
+        "activations": legend(charts.line_chart(
             "What a forward pass adds, in 32-bit and 16-bit numbers",
             [str(r["tokens"]) for r in act],
             [("32-bit", [r["fp32"] / GB for r in act], "a"),
              ("16-bit", [r["bf16"] / GB for r in act], "b")],
-            "GB added by the forward pass", "tokens per sequence", unit="GB", fmt="{:.1f}"),
+            "GB added by the forward pass", "tokens per sequence", unit="GB", fmt="{:.1f}",
+            end_labels=False),
+            [(f"32-bit numbers, {act[-1]['fp32'] / GB:.1f} GB at {act[-1]['tokens']:,} tokens", "a"),
+             (f"16-bit numbers (mixed precision), {act[-1]['bf16'] / GB:.1f} GB", "b")]),
     }
+
+
+def legend(fig: Fig, entries: list[tuple[str, str]], x: float = 92, y: float = 66) -> Fig:
+    """Name the lines of a chart in its empty top-left corner, between two grid lines."""
+    for i, (name, cls) in enumerate(entries):
+        yy = y + 20 * i
+        fig.o.append(f'<polyline points="{x:g},{yy:g} {x + 26:g},{yy:g}" class="f-series {cls}"/>')
+        fig.o.append(f'<circle cx="{x + 13:g}" cy="{yy:g}" r="4" class="f-dot {cls}"/>')
+        fig.text(x + 36, yy + 4, name, "f-tick strong")
+    return fig
 
 
 PANELS = {
     "timed_copy": ("timed_copy", "code/01-cluster/02_link_bandwidth.py", "copy_rate",
                    {1: ["buffer(src), buffer(dst)"], 2: ["range(WARMUP)", "not timed"],
-                    3: ["start = now()", "seconds = now()"], 4: ["range(REPEATS)", "b.copy_(a)"],
-                    5: ["return BUFFER_BYTES"]},
+                    3: ["start = now()"], 4: ["range(REPEATS)", "b.copy_(a)"],
+                    5: ["seconds = now()", "return BUFFER_BYTES"]},
                    "code-wide"),
     "training_step": ("training_step", "code/02-memory-wall/02_measure_step.py",
-                      ("logits = model(ids)", 'record(step, "clearing gradients")'),
-                      {1: ["logits = model(ids)", "loss = F.cross_entropy", 'record(step, "forward")'],
-                       2: ["loss.backward()", "del logits", 'record(step, "backward")'],
-                       3: ["optimizer.step()", 'record(step, "optimizer step")'],
-                       4: ["optimizer.zero_grad", 'record(step, "clearing gradients")']},
+                      ("# forward: every layer", 'record(step, "clearing gradients")'),
+                      {1: ["# forward:", "logits = model(ids)", "loss = F.cross_entropy",
+                           'record(step, "forward")'],
+                       2: ["# backward:", "loss.backward()", "del logits", 'record(step, "backward")'],
+                       3: ["# Adam creates", "optimizer.step()", 'record(step, "optimizer step")'],
+                       4: ["# the gradients are dropped", "optimizer.zero_grad",
+                           'record(step, "clearing gradients")']},
                       "code-wide"),
 }
 
@@ -203,10 +254,6 @@ def raw(html: str) -> str:
 
 
 def main() -> None:
-    GEN.mkdir(parents=True, exist_ok=True)
-    SVG.mkdir(exist_ok=True)
-    for old in list(GEN.glob("*")) + list(SVG.glob("*.svg")):
-        old.unlink()
     figs = build_figures()
     panels, listings, outputs, numbers = dict(PANELS), dict(LISTINGS), dict(OUTPUTS), variables()
     animations: dict = {}
@@ -220,21 +267,29 @@ def main() -> None:
             if clash:
                 raise SystemExit(f"{module.__name__} reuses the names {sorted(clash)}")
             target.update(extra)
+    # Everything is made in memory first, so a failure leaves the last good build in place.
+    files: dict[Path, str] = {}
     for name, fig in figs.items():
-        (SVG / f"{name}.svg").write_text(fig.standalone())
-        (GEN / f"fig_{name}.html").write_text(raw(f'<div class="ias-figure">{fig.inline()}</div>'))
+        files[SVG / f"{name}.svg"] = fig.standalone()
+        files[GEN / f"fig_{name}.html"] = raw(f'<div class="ias-figure">{fig.inline()}</div>')
     for name, frames in animations.items():
-        (GEN / f"anim_{name}.html").write_text(raw(player(frames)))
+        files[GEN / f"anim_{name}.html"] = raw(player(frames))
     for name, (fig, path, scope, steps, layout) in panels.items():
-        (GEN / f"panel_{name}.html").write_text(raw(panel(figs[fig].inline(), path, scope, steps, layout)))
+        files[GEN / f"panel_{name}.html"] = raw(panel(figs[fig].inline(), path, scope, steps, layout))
     for name, spec in outputs.items():
-        (GEN / f"out_{name}.html").write_text(raw(output(*spec)))
+        files[GEN / f"out_{name}.html"] = raw(output(*spec))
     for name, (path, scope) in listings.items():
-        (GEN / f"code_{name}.html").write_text(raw(listing(path, scope)))
-    (GEN / "head.html").write_text(page_head())
-    (BOOK / "_variables.yml").write_text(
-        "# Generated by bookkit.build from results/. Do not edit.\n"
-        + yaml.safe_dump(numbers, sort_keys=False))
+        files[GEN / f"code_{name}.html"] = raw(listing(path, scope))
+    files[GEN / "head.html"] = page_head()
+    files[BOOK / "_variables.yml"] = ("# Generated by bookkit.build from results/. Do not edit.\n"
+                                      + yaml.safe_dump(numbers, sort_keys=False))
+    GEN.mkdir(parents=True, exist_ok=True)
+    SVG.mkdir(exist_ok=True)
+    for old in list(GEN.glob("*")) + list(SVG.glob("*.svg")):
+        if old not in files:
+            old.unlink()
+    for path, text in files.items():
+        path.write_text(text)
     print(f"built {len(figs)} figures, {len(animations)} animations, {len(panels)} code panels, "
           f"{len(listings)} listings, {len(outputs)} outputs")
 

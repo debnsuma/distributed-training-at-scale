@@ -284,6 +284,35 @@ def ring_frames() -> list[tuple[Fig, str]]:
     return [(ring_frame(i), text) for i, text in enumerate(captions)]
 
 
+def fold_flow() -> Fig:
+    """The five things `fold` does, each with the rule it applies. Tall on purpose: it stands
+    beside a listing of thirty lines."""
+    steps = [("Trim what the mask hides", "rows and columns never needed",
+              "queries before it, keys after mine"),
+             ("Score this block", "my queries against these keys",
+              "the future is set to minus infinity"),
+             ("Raise the maximum", "largest score seen so far",
+              "m' = max(m, largest in the block)"),
+             ("Shrink what was kept", "measure it against the new maximum",
+              "sum and values times exp(m - m')"),
+             ("Add this block", "running sum, running values",
+              "add exp(x - m') and exp(x - m') * v")]
+    bw, bh, gap, x = 290, 84, 34, 54
+    f = Fig(x + bw + 20, 32 + len(steps) * (bh + gap) - gap,
+            "Folding one block into the running answer")
+    for i, (title, sub, rule) in enumerate(steps):
+        y = 16 + i * (bh + gap)
+        with f.step(i + 1):
+            f.rect(x, y, bw, bh, "f-box")
+            f.text(x + bw / 2, y + 28, title, "f-lbl head", "middle")
+            f.text(x + bw / 2, y + 48, sub, "f-lbl mute", "middle")
+            f.text(x + bw / 2, y + 68, rule, "f-tick", "middle")
+            f.badge(x - 28, y + bh / 2, i + 1)
+        if i < len(steps) - 1:
+            f.wire([(x + bw / 2, y + bh), (x + bw / 2, y + bh + gap - 1)])
+    return f
+
+
 # What the build collects
 
 
@@ -305,12 +334,7 @@ def figures(result) -> dict:
         "c08_three": three(table),
         "c08_balance": balance(paper),
         "c08_swap": swap(),
-        "c08_fold": flow("Folding one block into the running answer", [
-            ("Trim what the mask hides", "rows and columns never needed"),
-            ("Score this block", "my queries against these keys"),
-            ("Raise the maximum", "largest score seen so far"),
-            ("Shrink what was kept", "measure it against the new maximum"),
-            ("Add this block", "running sum, running values")]),
+        "c08_fold": fold_flow(),
         "c08_loop": flow("One trip round the ring, on one GPU", [
             ("Start with my own block", "keys and values of my tokens"),
             ("Pass it on, without waiting", "send right, receive from the left"),
@@ -372,6 +396,7 @@ LISTINGS = {
     "c08_pass_on": (f"code/{CH}/ring_attention.py", "pass_on"),
     "c08_swap": (f"code/{CH}/08_to_heads.py", ("def tokens_to_heads", "return heads_to_tokens")),
     "c08_gathered": (f"code/{CH}/05_gather.py", ("def gather(piece, order)", "return finish(run)")),
+    "c08_backward": (f"code/{CH}/09_backward.py", "backward_ring"),
 }
 
 _TORCHRUN = "uv run torchrun --nproc_per_node={} code/" + CH + "/{}.py"
@@ -385,6 +410,7 @@ OUTPUTS = {
     "c08_overlap": ("a100", CH, "07_overlap_g8", None, _TORCHRUN.format(8, "07_overlap")),
     "c08_swap_g8": ("a100", CH, "08_to_heads_g8", None, _TORCHRUN.format(8, "08_to_heads")),
     "c08_spark": ("spark", CH, "06_ring_g2", None, _TORCHRUN.format(2, "06_ring")),
+    "c08_backward_g8": ("a100", CH, "09_backward_g8", None, _TORCHRUN.format(8, "09_backward")),
 }
 
 
@@ -503,6 +529,18 @@ def variables(result) -> dict:
         "trip_ms": f"{hops * hop['transfer_ms']:.1f}",
         "share_percent": f"{100 * hops * hop['transfer_ms'] / long_ring['ms']:.0f}",
     }
+    # The way back: the second trip round the ring, against the first.
+    for g in COUNTS:
+        rows = result("a100", CH, f"09_backward_g{g}")["rows"]
+        far = _row(rows, tokens=LONG)
+        forward_peak = _row(ring[g]["rows"], tokens=LONG, layout="balanced")["peak"]
+        v[f"g{g}"]["back"] = {
+            "error": _sci(rows[0]["error"]), "check_tokens": f"{rows[0]['tokens']:,}",
+            "forward_ms": _ms(far["forward_ms"]), "backward_ms": _ms(far["backward_ms"]),
+            "both_ms": _ms(round(far["forward_ms"]) + round(far["backward_ms"])),
+            "ratio": f"{far['backward_ms'] / far['forward_ms']:.1f}",
+            "peak": _gb(far["peak"]), "peak_ratio": f"{far['peak'] / forward_peak:.1f}",
+        }
     v["overlap"] = {f"b{r['block']}": {
         "sent_mb": f"{r['sent'] / 2**20:.0f}", "compute": f"{r['compute_ms']:.2f}",
         "transfer": f"{r['transfer_ms']:.2f}",

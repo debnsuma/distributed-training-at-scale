@@ -111,7 +111,7 @@ Both classes return the same tokens for sample `i`, and the tests check that. Th
 
 Suppose the data cannot be prepared in advance. This is common: images are cropped and flipped differently every time they are shown, and text pipelines pick random windows out of long documents. Then the work has to happen in the loop, and the only way to make it faster is to do it on several processor cores at once.
 
-PyTorch's `DataLoader` does that with **worker processes**. With zero workers, the training process itself prepares each batch, and while it does so the GPU has nothing to do. With `num_workers=4`, four extra processes each prepare batches on their own core and send them to the training process, which only has to pick finished batches off a queue. The workers keep a few batches ready in advance, so in the good case one is already waiting whenever the loop asks.
+PyTorch's `DataLoader` does that with **worker processes**. With zero workers, the training process itself prepares each batch, and while it does so the GPU has nothing to do. With `num_workers=4`, four extra processes each prepare batches on their own core and send them to the training process, which only has to pick finished batches off a queue. The workers keep a few batches ready in advance, two for each worker unless the loader's `prefetch_factor` says otherwise, so in the good case one is already waiting whenever the loop asks.
 
 The third script measures supply by itself, with no model and no GPU: how many tokens per second come out of a loader in batches of {{< var c15.batch >}} sequences of {{< var c15.tokens >}} tokens.
 
@@ -122,14 +122,14 @@ The third script measures supply by itself, with no model and no GPU: how many t
 ::: {#fig-c15-supply}
 {{< include _generated/fig_c15_supply.html >}}
 
-Supply from one loader that tokenises text, on the {{< var a100.name >}}, which has {{< var c15.cores >}} processor cores. The memory-mapped token file is not drawn: at {{< var c15.supply.file >}} million tokens per second it would sit far above the top of this chart.
+Supply from one loader that tokenises text, on the {{< var a100.name >}}. Its operating system counts {{< var c15.cores >}} processor cores, two for every physical core. The memory-mapped token file is not drawn: at {{< var c15.supply.file >}} million tokens per second it would sit far above the top of this chart.
 :::
 
 Three things in this output are worth slowing down for.
 
 **One worker is not faster than none.** With one worker the loader delivers {{< var c15.supply.one_worker_pct >}}% of what it delivers with zero. The same single core is doing the same tokenising, and now every finished batch must also be packed up and passed between two processes. A worker has to buy back its own overhead before it helps.
 
-**More workers help, but not in proportion.** Four workers deliver {{< var c15.supply.w4 >}} million tokens per second and sixteen deliver {{< var c15.supply.w16 >}} million, which is {{< var c15.supply.w16_gain >}} times the supply of no workers, not sixteen times. Every batch still funnels through the one training process, and that part does not get faster.
+**More workers help, but not in proportion.** Four workers deliver {{< var c15.supply.w4 >}} million tokens per second and sixteen deliver {{< var c15.supply.w16 >}} million, which is {{< var c15.supply.w16_gain >}} times the supply of no workers, not sixteen times. The script does not separate out why. The likely reason is that every finished batch still has to be handed over to the one training process, and that part does not get faster however many workers stand behind it.
 
 **The token file beats every one of them.** Read with no workers, the memory-mapped file delivers {{< var c15.supply.file >}} million tokens per second, {{< var c15.supply.file_gain >}} times the tokeniser with no workers. And adding workers to the token file makes it *slower*: with 4 workers it delivers {{< var c15.supply.file_w4_pct >}}% of what it does with none. When a sample costs almost nothing to produce, passing batches between processes is all that is left, and workers only add to it. Workers buy back computation that must stay in the loop. Moving the computation out of the loop is cheaper than any number of them.
 
@@ -169,6 +169,8 @@ On the {{< var spark.name >}} the same script finds a single socket, and its cop
 
 {{< include _generated/out_c15_copy_spark.html >}}
 
+There the 256 MB move at {{< var c15.copy.spark_ordinary >}} GB per second from ordinary memory and {{< var c15.copy.spark_pinned >}} from pinned memory. The probable reason is the shared pool: with no separate GPU memory at the far end of a bus, the copy goes from main memory to main memory, and pinning has little left to save. Advice about pinned memory is advice about a kind of machine.
+
 ## Supply against demand
 
 Everything so far measured one stage alone. The last script puts the road together and trains.
@@ -178,10 +180,10 @@ The loop is data parallelism as @sec-data built it: every rank computes a gradie
 ::: {#fig-c15-loop .column-page-right}
 {{< include _generated/panel_c15_loop.html >}}
 
-One step of the training loop. The time between `t0` and `t1` is spent waiting for data, and the time between `t2` and `t3` in the all-reduce. The rest is computing.
+One step of the training loop. The time between `t0` and `t1` is spent waiting for data, and the time between `t2` and `t3` in the all-reduce. The rest is computing. The line that fills `ready` is used in @sec-data-loading-stall.
 :::
 
-Block 1 is the whole input pipeline as the training loop sees it: one call that returns when a batch is ready. If the loader has a batch waiting, the call returns immediately. If not, the loop stands still, and so does the GPU. The time spent in that call is the **waiting time**. @sec-scaling booked the same time as the data part of a step.
+Block 1 is the whole input pipeline as the training loop sees it: one call that returns when a batch is ready. If the loader has a batch waiting, the call returns immediately. If not, the loop stands still, and so does the GPU. The time spent in that call is the **waiting time**. The clock reading `t1` waits for the GPU, as every reading in this book does, so the copy of block 2 is counted with the waiting. For a batch of tokens the copy measurement above says how little that adds. @sec-scaling booked the same time as the data part of a step.
 
 The loader is the shard from the start of the chapter attached to one of the two sources:
 
@@ -197,7 +199,9 @@ The loop is fed in several ways. First with a single batch that already sits on 
 
 {{< include _generated/out_c15_feed_g1.html >}}
 
-The first line is the demand: one GPU consumes {{< var c15.g1.ready >}} million tokens per second of this model, one step every {{< var c15.g1.ready_step >}} ms. The second line is the token file with no workers. It reaches {{< var c15.g1.file >}} million, with {{< var c15.g1.file_wait_ms >}} ms of waiting in each step: stacking {{< var c15.batch >}} rows into a batch takes the training process a little time even when the rows cost nothing. The third line switched pinning off and reached {{< var c15.g1.unpinned >}} million. Across the four GPU counts in this chapter the run without pinning is sometimes ahead and sometimes behind, never by more than {{< var c15.pin_gap_max >}}%, which is the noise of the measurement. For token batches pinned memory makes no difference that can be seen, as the copy measurement predicted.
+Each row is one way of feeding the loop. Its times are averages over the ranks, which on one GPU means the one rank there is. The all-reduce column ends with the part of it that a rank spent standing still until the last rank was ready, which is nothing when there is one rank; it matters in @sec-data-loading-stall.
+
+The row for the batch already on the GPU is the demand: one GPU consumes {{< var c15.g1.ready >}} million tokens per second of this model, one step every {{< var c15.g1.ready_step >}} ms. The next row is the token file with no workers. It reaches {{< var c15.g1.file >}} million, with {{< var c15.g1.file_wait_ms >}} ms of waiting in each step: stacking {{< var c15.batch >}} rows into a batch takes the training process a little time even when the rows cost nothing. The row after that switched pinning off and reached {{< var c15.g1.unpinned >}} million. Across the four GPU counts in this chapter the two differ by {{< var c15.pin_gap_max >}}% at most, too little in runs this short to call an effect. For token batches pinned memory makes no difference that can be seen, as the copy measurement predicted.
 
 Then the text source. With no workers the loop waits {{< var c15.g1.w0.wait_ms >}} ms in every step, {{< var c15.g1.w0.wait >}}% of it, and runs at {{< var c15.g1.w0.rate >}} million tokens per second, {{< var c15.g1.w0.pct >}}% of what the GPU could do. This is a data-bound job, and notice the "computes" column: it is nearly the same in every line. The GPU is not slower. It is idle. Workers bring the waiting down, and with {{< var c15.g1.best >}} workers the loop reaches {{< var c15.g1.best_rate >}} million tokens per second.
 
@@ -208,28 +212,30 @@ Now all {{< var c15.gpus >}} GPUs. Every rank runs its own loader with its own w
 ::: {#fig-c15-feed}
 {{< include _generated/fig_c15_feed.html >}}
 
-Throughput of the small model on {{< var c15.gpus >}} GPUs when text is tokenised in the loop, against the number of workers for each rank. The dashed lines are the demand, and the token file read with no workers.
+Throughput of the small model on {{< var c15.gpus >}} GPUs when text is tokenised in the loop, against the number of workers for each rank. The dashed line is the demand. The token file read with no workers lies so close to it that it is given as a number under the chart.
 :::
 
-With no workers, {{< var c15.g8.w0.wait >}}% of every step is waiting for the batch, and eight A100s deliver {{< var c15.g8.w0.rate >}} million tokens per second where they could deliver {{< var c15.g8.ready >}} million. Workers close most of the gap. With 4 workers for each rank the job reaches {{< var c15.g8.w4.rate >}} million tokens per second, which is {{< var c15.g8.w4.file_pct >}}% of what the token file reaches with no workers at all, and the best of all the settings, {{< var c15.g8.best >}} workers, reaches {{< var c15.g8.best_rate >}} million. The token file itself lands within {{< var c15.file_gap_max >}}% of the demand at every GPU count, sometimes a little above it, which again is the noise of a step this short.
+With no workers, {{< var c15.g8.w0.wait >}}% of every step is waiting for the batch, and eight A100s deliver {{< var c15.g8.w0.rate >}} million tokens per second where they could deliver {{< var c15.g8.ready >}} million. Workers close most of the gap. With 4 workers for each rank the job reaches {{< var c15.g8.w4.rate >}} million tokens per second, which is {{< var c15.g8.w4.file_pct >}}% of what the token file reaches with no workers at all, and the best of all the settings, {{< var c15.g8.best >}} workers, reaches {{< var c15.g8.best_rate >}} million. The token file itself lands within {{< var c15.file_gap_max >}}% of the demand at every GPU count.
 
-### Waiting that hides in the all-reduce
+### Waiting that hides in the all-reduce {#sec-data-loading-stall}
 
-Look again at the first rows of the text source, and this time at the all-reduce column. When the batch was already on the GPU the all-reduce took {{< var c15.g8.ready_sync >}} ms. With no workers it took {{< var c15.g8.w0.sync_ms >}} ms, with 1 worker for each rank {{< var c15.g8.w1.sync_ms >}} ms, and with 2 workers {{< var c15.g8.w2.sync_ms >}} ms. The gradients did not get bigger and the links did not get slower. So where did the time go?
+Look again at the rows of the text source, and this time at the all-reduce column. When the batch was already on the GPU the all-reduce took {{< var c15.g8.ready_sync >}} ms. With no workers it took {{< var c15.g8.w0.sync_ms >}} ms, with 1 worker for each rank {{< var c15.g8.w1.sync_ms >}} ms, and with 2 workers {{< var c15.g8.w2.sync_ms >}} ms. The gradients did not get bigger and the links did not get slower. So where did the time go?
 
-An all-reduce needs every rank to arrive. Batches do not become ready at the same moment on every rank, and with workers they arrive in bursts: at a given step one rank finds a batch waiting in its queue and another finds its queue empty. The lucky rank records almost no waiting, runs its forward and backward pass, enters the all-reduce, and stands there until the unlucky rank has caught up. Its GPU is idle for exactly as long as the other rank's loader was late, but the idle time is booked under communication. @sec-scaling separated the two by comparing the moments at which the ranks were ready. The loop here does not, so the stall shows in the all-reduce column.
+An all-reduce needs every rank to arrive. Batches do not become ready at the same moment on every rank, and with workers they arrive in bursts: at a given step one rank finds a batch waiting in its queue and another finds its queue empty. The lucky rank records almost no waiting, runs its forward and backward pass, enters the all-reduce, and stands there until the unlucky rank has caught up. Its GPU is idle for exactly as long as the other rank's loader was late, but the idle time is booked under communication.
+
+The loop measures this with the idea @sec-scaling used to tell waiting from communication. Every rank notes the moment its gradient is ready, which is the line that fills `ready` in @fig-c15-loop. At the end the ranks compare notes. In each step the exchange could not begin before the last rank was ready, so whatever a rank spent between its own moment and that one was waiting, not communicating. That is the figure each row prints after "of which". With no workers it is {{< var c15.g8.w0.held_ms >}} of the {{< var c15.g8.w0.sync_ms >}} ms, with 1 worker {{< var c15.g8.w1.held_ms >}} of {{< var c15.g8.w1.sync_ms >}}, and with 2 workers {{< var c15.g8.w2.held_ms >}} of {{< var c15.g8.w2.sync_ms >}}. What is left over is the exchange itself: {{< var c15.g8.w0.reduce_ms >}}, {{< var c15.g8.w1.reduce_ms >}} and {{< var c15.g8.w2.reduce_ms >}} ms. Even with the batch already on the GPU the standing still is not quite nothing, {{< var c15.g8.ready_held >}} ms, because eight ranks never finish a backward pass at the same instant.
 
 ::: {#fig-c15-wait}
 {{< include _generated/fig_c15_wait.html >}}
 
-The runs on {{< var c15.gpus >}} GPUs as one bar each, drawn to scale. Marigold is waiting for the batch, the lighter tint is the all-reduce, and white is computing. The three numbers after each total are those parts in that order.
+The runs on {{< var c15.gpus >}} GPUs as one bar each, drawn to scale. The two tints of marigold are a rank waiting for its own batch and a rank standing in the all-reduce until another rank has its batch. Grey is the all-reduce itself and white is computing. The four numbers after each total are those parts in that order.
 :::
 
-@fig-c15-wait is the picture to remember from this chapter. The white part of every bar, the computing, hardly changes from row to row. What changes is the coloured part in front of it, and in the rows with few workers a good share of that colour is the lighter tint. Going from no workers to 1 cut the waiting from {{< var c15.g8.w0.wait_ms >}} to {{< var c15.g8.w1.wait_ms >}} ms and the step went only from {{< var c15.g8.w0.total_ms >}} ms to {{< var c15.g8.w1.total_ms >}}, because the all-reduce grew at the same time. Counted together, the waiting and the growth of the all-reduce take {{< var c15.g8.w1.stalled >}}% of the step with 1 worker, where the waiting column alone says {{< var c15.g8.w1.wait >}}%.
+@fig-c15-wait is the picture to remember from this chapter. The white part of every bar, the computing, hardly changes from row to row. What changes is the colour in front of it, and both tints of marigold are one thing seen from two sides: a GPU with no batch to work on. With 1 worker for each rank the waiting column says {{< var c15.g8.w1.wait >}}% of the step. Counted together, a rank's own waiting and its standing still for other ranks take {{< var c15.g8.w1.stalled >}}%.
 
 This is the multi-GPU twist on a data-bound job. On one GPU, starvation shows up where it happens. On several, one starved rank stalls all the others, and the stall appears in the wrong column.
 
-**The processor is a shared budget.** The machine has {{< var c15.cores >}} cores for {{< var c15.gpus >}} GPUs, {{< var c15.cores_per_gpu >}} for each. A rank needs a core for itself, and the rest of its share is all it can usefully give to workers. Here 4 workers for each rank gave {{< var c15.g8.w4.rate >}} million tokens per second, 8 gave {{< var c15.g8.w8.rate >}} million and 16, which is {{< var c15.scale.w16_processes >}} processes on {{< var c15.cores >}} cores, gave {{< var c15.g8.w16.rate >}} million: once the waiting is gone, more workers buy nothing. A setting copied from a single-GPU experiment is multiplied by the number of ranks on a full node, which is why the ratio of processor cores to GPUs is worth knowing about any machine before it is rented.
+**The processor is a shared budget.** The operating system of this machine counts {{< var c15.cores >}} cores for {{< var c15.gpus >}} GPUs, {{< var c15.cores_per_gpu >}} for each, and half as many physical ones. A rank needs a core for itself, and the rest of its share is all it can usefully give to workers. Here 4 workers for each rank gave {{< var c15.g8.w4.rate >}} million tokens per second, 8 gave {{< var c15.g8.w8.rate >}} million and 16, which is {{< var c15.scale.w16_processes >}} processes on {{< var c15.cores >}} cores, gave {{< var c15.g8.w16.rate >}} million: once the waiting is gone, more workers buy nothing. A setting copied from a single-GPU experiment is multiplied by the number of ranks on a full node, which is why the ratio of processor cores to GPUs is worth knowing about any machine before it is rented.
 
 ::: {#fig-c15-scaling}
 {{< include _generated/fig_c15_scaling.html >}}

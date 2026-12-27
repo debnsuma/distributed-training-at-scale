@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from bookkit import charts
 from bookkit.figures import flow
 from bookkit.svg import Fig
 
@@ -30,21 +29,21 @@ def two_servers(cost: dict) -> Fig:
     inside, net = cost["inside"], cost["rates"][SHOWN_NETWORK]
     thick = 26
     thin = max(thick * net / inside, 1.2)
-    for s, x0 in enumerate((16, 404)):
-        f.rect(x0, 34, 300, 236, "f-panel")
+    for s, x0 in enumerate((16, 424)):  # two frames of 280, with room between for the label
+        f.rect(x0, 34, 280, 236, "f-panel")
         f.tag(x0 + 10, 24, f"server {s}")
-        f.rect(x0 + 16, 62, 268, thick, "f-cell hot")
-        outline(f, x0 + 16, 62, 268, thick)
+        f.rect(x0 + 14, 62, 252, thick, "f-cell hot")
+        outline(f, x0 + 14, 62, 252, thick)
         for i in range(4):
-            x = x0 + 16 + i * 69
-            f.wire([(x + 30, 62 + thick), (x + 30, 116)], arrow=False)
-            f.rect(x, 116, 61, 44, "f-box dark")
-            f.text(x + 30.5, 143, f"GPU {i}", "f-lbl small inv", "middle")
-            f.wire([(x + 30, 160), (x + 30, 190)], arrow=False)
-        f.rect(x0 + 16, 190, 268, 60, "f-box soft")
-        f.text(x0 + 150, 214, "host: processor, memory", "f-lbl small", "middle")
-        f.text(x0 + 150, 234, "and the network card", "f-lbl small", "middle")
-    hot_line(f, [(300, 220), (420, 220)], thin)
+            x = x0 + 14 + i * 65.3
+            f.wire([(x + 28, 62 + thick), (x + 28, 116)], arrow=False)
+            f.rect(x, 116, 56, 44, "f-box dark")
+            f.text(x + 28, 143, f"GPU {i}", "f-lbl small inv", "middle")
+            f.wire([(x + 28, 160), (x + 28, 190)], arrow=False)
+        f.rect(x0 + 14, 190, 252, 60, "f-box soft")
+        f.text(x0 + 140, 214, "host: processor, memory", "f-lbl small", "middle")
+        f.text(x0 + 140, 234, "and the network card", "f-lbl small", "middle")
+    hot_line(f, [(282, 220), (438, 220)], thin)
     f.text(360, 206, "the network", "f-lbl small", "middle")
     f.text(16, 290, f"Thickness to scale: {inside:.0f} GB/s measured inside a server, "
            f"{net:.1f} GB/s computed for a {SHOWN_NETWORK} network.", "f-lbl small mute")
@@ -89,6 +88,22 @@ def link_speeds(cost: dict) -> Fig:
                "f-tick strong")
     f.text(16, 30 + len(rows) * 34, "Bars to scale. A network's figure is its advertised speed "
            "divided by 8: the most it could ever carry.", "f-lbl small mute")
+    return f
+
+
+def two_paths(inside: dict, network: dict) -> Fig:
+    """One all-reduce over the server's links and over sockets. Both bars are measured."""
+    rows = [("the server's own links", inside["seconds"] * 1000),
+            ("sockets, as between servers", network["seconds"] * 1000)]
+    f = Fig(720, 44 + len(rows) * 34, "One all-reduce of 1 GB across two halves of one server, over two paths")
+    x0, w, top = 200, 380, max(v for _, v in rows)
+    for i, (name, value) in enumerate(rows):
+        y = 12 + i * 34
+        f.text(x0 - 10, y + 16, name, "f-lbl small", "end")
+        f.rect(x0, y, max(w * value / top, 1.5), 22, "f-bar")
+        f.text(x0 + w * value / top + 8, y + 16, f"{ms(value)} ms, measured", "f-tick strong")
+    f.text(16, 30 + len(rows) * 34, "Bars to scale. The same eight GPUs and the same tensor: only "
+           "the path between the two halves differs.", "f-lbl small mute")
     return f
 
 
@@ -153,10 +168,7 @@ def figures(result) -> dict:
         "c16_link_speeds": link_speeds(cost),
         "c16_ring_crossing": ring_crossing(cost),
         "c16_method_cost": method_cost(cost),
-        "c16_paths": charts.bar_chart(
-            "One all-reduce of 1 GB across two halves of one server, over two paths",
-            ["links inside the server", "sockets, as between servers"],
-            [p["seconds"] * 1000 for p in paths], "milliseconds", "path between the two halves"),
+        "c16_paths": two_paths(*paths),
         "c16_launch_flow": flow("What every process does when it starts", [
             ("Read the environment", "the launcher wrote it"),
             ("Pick a GPU", "by local rank, not by rank"),
@@ -172,8 +184,8 @@ CAPTIONS = [
     "One launcher starts on each server. Each is told: two nodes, which one it is, and the master address.",
     "Each launcher starts four processes and writes a rank into the environment of every one.",
     "The launcher of node 0 opens a small store at the master address. It is the meeting point.",
-    "Every process connects to the store and leaves its own address there.",
-    "All eight have checked in, so each reads the addresses of the others. One missing process stalls this step.",
+    "Every process connects to the store and reports in.",
+    "All eight have checked in, and through the store they learn how to reach one another. One missing process stalls this step.",
     "The processes connect to each other directly: links inside a server, the network between servers.",
     "The first collective crosses all of it. The store carries none of the training data.",
 ]
@@ -206,7 +218,7 @@ def rendezvous_frame(step: int) -> Fig:
         f.rect(sx, sy, sw, sh, "f-cell hot" if step in (3, 4, 5) else "f-box")
         outline(f, sx, sy, sw, sh)
         f.text(sx + sw / 2, sy + 19, "store at the master address", "f-lbl small", "middle")
-        note = {3: "waiting for 8 processes", 4: "checking in", 5: "8 of 8: addresses handed out"}
+        note = {3: "waiting for 8 processes", 4: "checking in", 5: "8 of 8: introductions made"}
         f.text(sx + sw / 2, sy + 37, note.get(step, "its work is done"), "f-lbl small", "middle")
     if step in (4, 5):
         for n in range(2):
@@ -234,11 +246,11 @@ def animations(result) -> dict:
 SCRIPT = f"{DIR}/01_what_each_process_sees.py"
 PANELS = {
     "c16_launch": ("c16_launch_flow", SCRIPT,
-                   ('rank = int(os.environ["RANK"])', "rows = [row.tolist()"),
-                   {1: ['os.environ["', "socket.getfqdn"],
-                    2: ["torch.device(", "set_device", "visible", "physical ="],
+                   ("# 1. What the launcher wrote", "rows = [row.tolist()"),
+                   {1: ['os.environ["'],
+                    2: ["torch.device(", "set_device", "shown = ", "physical = "],
                     3: ["start = time", "init_process_group", "seconds = time"],
-                    4: ["mine = ", "rows = ", "all_gather"]},
+                    4: ["me = [", "mine = ", "rows = ", "all_gather"]},
                    "code-wide"),
 }
 LISTINGS = {
@@ -292,7 +304,7 @@ def variables(result) -> dict:
         "r5": {"rank": rank5[0], "node": rank5[1], "local": rank5[2], "gpu": rank5[3]},
         "last_gpu": max(row[3] for row in two["rows"]),
         "visible_0": two["environment_of_rank_0"]["CUDA_VISIBLE_DEVICES"],
-        "gone": {"patience": gone["patience"], "waited": f"{gone['waited']:.0f}",
+        "gone": {"patience": gone["patience"], "processes": 2 * gone.get("per_node", 4), "waited": f"{gone['waited']:.0f}",
                  "script_lines": gone["script_lines"], "error_lines": gone["error_lines"],
                  "default": gone["default_patience"],
                  "default_minutes": gone["default_patience"] // 60},

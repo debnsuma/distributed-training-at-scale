@@ -14,11 +14,11 @@ People who work in teams solved this long ago by giving names to the few pattern
 
 Distributed computing has the same small vocabulary, and its words are called **collectives**. A collective is an operation that a whole group of GPUs carries out together. Each GPU in the group makes the same call at the same point in its program, and the library works out who sends what to whom. There are seven that matter for training. Three of them appear in nearly every method in this book, so the time spent here is repaid many times over.
 
-Two words before starting. The number of GPUs in the group is written [G]{.dG}. Each GPU has a **rank**: its number within the group, from 0 to [G]{.dG} - 1. A program started on four GPUs is really four copies of the same script, one process for each GPU, and the rank is the only thing that tells a copy which one it is.
+Two words before starting. The number of GPUs in the group is written [G]{.dG}. Each GPU has a **rank**: its number within the group, from 0 to [G]{.dG} - 1. A program started on four GPUs is really four copies of the same script, one process for each GPU. A launcher, `torchrun`, starts the copies and hands each one its rank, and the rank is the only thing that tells a copy which one it is.
 
 ## A small example that shows its working
 
-Every collective in this chapter is first run on the same small example: four GPUs, with four numbers on each. The numbers are chosen so that the answers explain themselves. GPU 0 holds 1, 2, 3, 4. GPU 1 holds the same numbers multiplied by 10. GPU 2 holds them multiplied by 100, and GPU 3 by 1,000.
+Each of the seven is first run on the same small example: four GPUs, with four numbers on each. The numbers are chosen so that the answers explain themselves. GPU 0 holds 1, 2, 3, 4. GPU 1 holds the same numbers multiplied by 10. GPU 2 holds them multiplied by 100, and GPU 3 by 1,000.
 
 The point of this choice is that a sum now records who contributed to it. If a cell somewhere contains 110, it can only be 10 from GPU 1 plus 100 from GPU 2. A cell containing 1111 has heard from everybody. Partial results, which are usually invisible, can be read straight off the page.
 
@@ -66,7 +66,7 @@ The three collectives without a root. All-reduce gives everyone the whole sum, a
 
 {{< include _generated/out_c03_all_to_all.html >}}
 
-One more collective completes the set, although it adds nothing up. In an **all-to-all**, every GPU holds a different piece for every other GPU, and all the pieces are delivered at once: afterwards GPU *r* holds what each of the others had set aside for it. It is the collective for *re-sorting data across the group*, for instance when each token of a batch has to be processed on whichever GPU holds the part of the model that the token needs, which is the situation of @sec-expert.
+An eighth collective is worth knowing by name, although it adds nothing up and this chapter does not run it. In an **all-to-all**, every GPU holds a different piece for every other GPU, and all the pieces are delivered at once: afterwards GPU *r* holds what each of the others had set aside for it. It is the collective for *re-sorting data across the group*, for instance when each token of a batch has to be processed on whichever GPU holds the part of the model that the token needs, which is the situation of @sec-expert, where it is built and measured.
 
 A useful habit when meeting any distributed training method is to ask three questions of each of its communication steps. Does every GPU put in a whole tensor or a piece? Is the data added up or only moved? Does every GPU get back a whole tensor or a piece? The answers name the collective.
 
@@ -88,7 +88,7 @@ $$\text{all-reduce} = \text{reduce-scatter, then all-gather}$$
 The same four GPUs taken through reduce-scatter and then all-gather. The end state is the one all-reduce produces in a single call.
 :::
 
-This is more than a curiosity. It says that all-reduce does two jobs, and that a method is free to do other work between them. A method that keeps the weights in slices, such as the one built in @sec-zero, does precisely that: reduce-scatter after the backward pass, an optimizer step on each GPU's own slice, and all-gather when the full weights are needed again. Seen this way, such a method does not communicate more than plain all-reduce training. It makes the same two trips, with something useful in the middle.
+This is more than a curiosity. It says that all-reduce does two jobs, and that a method is free to do other work between them. A method that keeps the weights in slices, such as the one built in @sec-zero, does precisely that: reduce-scatter after the backward pass, an optimizer step on each GPU's own slice, and all-gather when the full weights are needed again. It makes the same two trips as plain all-reduce training, with something useful in the middle.
 
 The second script checks the identity with PyTorch's own calls. The two-step route is four lines.
 
@@ -110,7 +110,7 @@ The first plan anyone thinks of uses two collectives already seen. Reduce everyt
 
 {{< include _generated/code_c03_through_root.html >}}
 
-It is short and it is correct. Now count what GPU 0 has to do. It receives a whole tensor from each of the other [G]{.dG} - 1 GPUs, one after another, and then sends a whole tensor to each of them, one after another. Meanwhile the others mostly wait for their turn. All the traffic of the group squeezes through one GPU, and the amount of it grows in step with the size of the group.
+It is short and it is correct. Now count what GPU 0 has to do. It receives a whole tensor from each of the other [G]{.dG} - 1 GPUs, one after another, and then sends a whole tensor to each of them, one after another. Meanwhile the others mostly wait for their turn. All the traffic of the group squeezes through one GPU, and it grows in step with the size of the group.
 
 ::: {#fig-c03-root-or-ring}
 {{< include _generated/fig_c03_root_or_ring.html >}}
@@ -194,7 +194,7 @@ Two things in these numbers do not fit the count of bytes, and both are instruct
 
 The first is that the hand-built ring also slows down as the group grows, from {{< var c03.g2.ring_ms >}} ms to {{< var c03.g8.ring_ms >}} ms, although the amount each GPU sends only rises from 1 tensor to 1.75. The bytes cannot explain that. What grows is the number of steps: 2 on two GPUs, 14 on eight, and every step costs something however little it carries. That second kind of cost is the subject of @sec-collectives-steps.
 
-The second is the last line of the output, and it is a humbling one. The built-in all-reduce takes {{< var c03.g8.built_ms >}} ms, about {{< var c03.g8.hand_over_built >}} times faster than the ring written by hand, and it grows only from {{< var c03.g2.built_ms >}} ms on two GPUs. The difference is in the craft. The hand-built version makes a separate request to the library for every step, waits for each to finish, and does its addition as a separate operation afterwards. NCCL, the library underneath PyTorch's collectives, cuts the tensor into many small chunks and keeps them streaming, adding as the data arrives, so that the links are never idle between steps. The hand-built collectives are for understanding. For training, use the built-in calls.
+The second is the last line of the output, and it is a humbling one. The built-in all-reduce takes {{< var c03.g8.built_ms >}} ms, about {{< var c03.g8.hand_over_built >}} times faster than the ring written by hand, and it grows only from {{< var c03.g2.built_ms >}} ms on two GPUs. The difference is in the craft. The hand-built version makes a separate request to the library for every step, waits for each to finish, and does its addition as a separate operation afterwards. NCCL, the library underneath PyTorch's collectives, is designed to avoid all three: it cuts the tensor into many small chunks and keeps them streaming, adding as the data arrives, so that the links are not left idle between steps. The hand-built collectives are for understanding. For training, use the built-in calls.
 
 ## Fewer steps, or fewer bytes {#sec-collectives-steps}
 
@@ -228,11 +228,11 @@ There is a third design that takes the best of both, called **halving-doubling**
 | Tree | $2 * \log_2 \dG$ | $\log_2 \dG$ tensors | {{< var c03.shape_tree.steps >}} steps, {{< var c03.shape_tree.tensors >}} tensors |
 | Halving-doubling | $2 * \log_2 \dG$ | $2 * (\dG - 1) / \dG$ tensors | {{< var c03.shape_halving_doubling.steps >}} steps, {{< var c03.shape_halving_doubling.tensors >}} tensors |
 
-The sixth script builds all three by hand from the same sends and receives and times them on 8 GPUs, on tensors from {{< var c03.shape_small >}} to {{< var c03.shape_big >}}, with the built-in all-reduce beside them.
+The sixth script builds all three by hand from the same sends and receives and times them on 8 GPUs, on tensors from {{< var c03.shape_small >}} to {{< var c03.shape_big >}}, with the built-in all-reduce beside them. It runs every version a few hundred times before it starts the clock. The first calls after a program starts are slow, because connections are being opened and the machine is waking up, and whatever is timed first would pay for that: without that, the smallest tensor looks slower than it is.
 
 {{< include _generated/out_c03_shapes.html >}}
 
-Compare the ring and the tree at the two ends. At {{< var c03.shape_small >}} the ring takes {{< var c03.shape_ring.small_ms >}} ms and the tree {{< var c03.shape_tree.small_ms >}} ms: with almost nothing to carry, the tree's {{< var c03.shape_tree.steps >}} steps beat the ring's {{< var c03.shape_ring.steps >}} by a factor of about {{< var c03.tree_small_gain >}}. At {{< var c03.shape_big >}} the order is reversed. The ring takes {{< var c03.shape_ring.big_ms >}} ms and the tree {{< var c03.shape_tree.big_ms >}} ms, {{< var c03.tree_big_loss >}} times longer, because the tree's busiest GPU has to push {{< var c03.shape_tree.tensors >}} whole tensors through its link where a GPU on the ring pushes {{< var c03.shape_ring.tensors >}}.
+Compare the ring and the tree at the two ends. The tensors up to {{< var c03.shape_tiny_last >}} carry almost nothing, and the times of such small messages jump about on this machine: the hand-built versions that swap run at two speeds about a factor of two apart, and stay at one for a few dozen calls before changing to the other. In this run halving-doubling shows both, {{< var c03.shape_halving_doubling.small_worst_ms >}} ms and {{< var c03.shape_halving_doubling.small_ms >}} ms, for tensors that ought to cost the same. The cause was not tracked down. So for the small end take the quietest of those lines: {{< var c03.shape_ring.small_ms >}} ms for the ring and {{< var c03.shape_tree.small_ms >}} ms for the tree. With nothing to carry, the time is all steps, and the tree has {{< var c03.shape_tree.steps >}} of them where the ring has {{< var c03.shape_ring.steps >}}. The tree wins by a factor of about {{< var c03.tree_small_gain >}}, which is more than the {{< var c03.steps_ratio >}} that the count of steps alone would give, because the steps are not alike. A step of the ring is a swap: a send and a receive handed to the library together and waited for. A step of the tree is a single send or a single receive. At {{< var c03.shape_big >}} the order is reversed. The ring takes {{< var c03.shape_ring.big_ms >}} ms and the tree {{< var c03.shape_tree.big_ms >}} ms, {{< var c03.tree_big_loss >}} times longer, because the tree's busiest GPU has to push {{< var c03.shape_tree.tensors >}} whole tensors through its link where a GPU on the ring pushes {{< var c03.shape_ring.tensors >}}.
 
 ::: {#fig-c03-tree-vs-ring}
 {{< include _generated/fig_c03_tree_vs_ring.html >}}
@@ -242,7 +242,9 @@ The tree's time as a multiple of the ring's, in black, on 8 GPUs. The marigold l
 
 @fig-c03-tree-vs-ring shows where one hands over to the other. Small tensors are ruled by the number of steps, large ones by the number of bytes, and somewhere between a few megabytes and a few tens of megabytes the two terms change places. Halving-doubling, which is thrifty on both counts, is the fastest of the three hand-built versions on the {{< var c03.shape_big >}} tensor at {{< var c03.shape_halving_doubling.big_ms >}} ms.
 
-The last lines of the output fit the two terms of the model to each design, taking the latency from the smallest tensor and the bandwidth from what is left of the largest. A single step costs between {{< var c03.latency_low >}} and {{< var c03.latency_high >}} microseconds in these hand-built versions. That is the time a link running at {{< var c03.link >}} GB per second would need for tens of megabytes, which is why nothing smaller than that can be sent at anything like the speed of the link.
+The last lines of the output fit the two terms of the model to each design, taking the latency from the quietest of the small tensors and the bandwidth from what is left of the largest. A single step costs between {{< var c03.latency_low >}} and {{< var c03.latency_high >}} microseconds in these hand-built versions: {{< var c03.shape_tree.latency_us >}} for the single message of a tree step, {{< var c03.shape_ring.latency_us >}} for a swap on the ring. That is the time a link running at {{< var c03.link >}} GB per second would need for ten megabytes or more, which is why nothing smaller than that can be sent at anything like the speed of the link.
+
+The fitted bandwidths, from {{< var c03.fit_rate_low >}} to {{< var c03.fit_rate_high >}} GB per second, are well below the {{< var c03.link >}} of a plain copy, and the code says why. The model charges only for what the busiest GPU sends, but GPU 0 of the tree also receives a whole tensor for every one it sends, one after the other. And every hand-built step waits for its message to arrive and only then adds it in, as a second pass over the same data. The cost model is a way of reasoning about which term matters, not a stopwatch.
 
 Which design is best therefore depends on the size of the message, on the size of the group, and on the wiring. The last of these is called the **topology** of the machine. A ring asks least of it: each GPU needs a good link to two neighbours and to nobody else. A tree and halving-doubling pair up GPUs that are far apart. On this machine that is free, because @sec-cluster found every pair of GPUs joined directly at the same speed. On a machine where only some pairs have a direct link, or across several machines joined by a slower network, a long-distance hop may travel a slow path or share one with other traffic, and a schedule that looks best on paper can lose to a plain ring. With thousands of GPUs the balance tips the other way: thousands of steps in a row are too many even for large tensors, and trees take over.
 
@@ -252,7 +254,7 @@ Nobody chooses by hand. The built-in all-reduce is the fastest entry on every li
 
 From here on, the collectives are PyTorch's. Three details of those calls are worth knowing before timing them. `dist.all_reduce(x)` works *in place*: the sum replaces the contents of `x` on every GPU, so no second tensor of that size is needed, while reduce-scatter and all-gather write into a separate output tensor because their output has a different size from their input. Adding is only the default way to combine: the `op` argument also offers the maximum, the minimum and the product. And every call waits until the collective has finished on this GPU, unless it is given `async_op=True`, in which case it returns at once with a handle whose `wait()` can be called later. That is how a program keeps computing while a collective is in flight.
 
-The last script times the three that matter, on tensors from {{< var c03.small_mb >}} MB to {{< var c03.big_mb >}} MB. The timing follows the rules set in @sec-cluster, wait for the GPU before each reading of the clock, with two additions. A collective is not finished until its slowest GPU has finished, so each GPU times the calls and the largest of their times is the one that counts. Finding that largest value across the group is, fittingly, an all-reduce with "maximum" in place of "add". And because the very first calls of a collective include one-off setup inside the library, the measurement is repeated for several rounds and the quietest round is kept.
+The last script times the three that matter, on tensors from {{< var c03.small_mb >}} MB to {{< var c03.big_mb >}} MB. The timing follows the rules set in @sec-cluster, wait for the GPU before each reading of the clock, with two additions. A collective is not finished until its slowest GPU has finished, so each GPU times the calls and the largest of their times is the one that counts. Finding that largest value across the group is, fittingly, an all-reduce with "maximum" in place of "add". And as in the previous script, each collective is first run without the clock, a few thousand times here, before the measurement is repeated for several rounds and the quietest round is kept.
 
 {{< include _generated/code_c03_timed.html >}}
 
@@ -277,7 +279,7 @@ Now read the last line of each block, from the top of the output to the bottom. 
 ::: {#fig-c03-rate}
 {{< include _generated/fig_c03_rate.html >}}
 
-The rate at which each GPU moves data during an all-reduce on 8 GPUs, for tensors of growing size. A plain copy between two GPUs on this machine runs at about {{< var c03.link >}} GB per second.
+The rate at which each GPU moves data during an all-reduce on 8 GPUs, in black, for tensors of growing size. The marigold line is the speed of a plain copy between two GPUs on this machine, about {{< var c03.link >}} GB per second.
 :::
 
 For the {{< var c03.big_mb >}} MB tensor the rate is {{< var c03.g8.rate >}} GB per second, which is {{< var c03.g8.rate_share >}} percent of the {{< var c03.link >}} GB per second that a single uninterrupted copy achieves. That is reached while all eight GPUs are sending and receiving at once and the data is being added up as well as moved. For large tensors, the ring formula and the bandwidth from @sec-cluster come close to predicting what an all-reduce costs.
@@ -288,7 +290,7 @@ The consequence for training is direct. A separate all-reduce for every small te
 
 ### More GPUs, nearly the same time
 
-The chart compares the measured time for the {{< var c03.big_mb >}} MB all-reduce with the prediction from the ring formula, which is the amount each GPU sends divided by the copy speed from @sec-cluster.
+The chart and the table compare the measured time for the {{< var c03.big_mb >}} MB all-reduce with a prediction: the amount each GPU sends on a ring, divided by the copy speed from @sec-cluster.
 
 ::: {#fig-c03-gpus}
 {{< include _generated/fig_c03_gpus.html >}}
@@ -304,11 +306,11 @@ One all-reduce of the largest tensor on 2, 4 and 8 GPUs. The black line is the m
 
 Going from 2 GPUs to 8 multiplies the size of the group by four. The time for the all-reduce goes from {{< var c03.g2.ar_ms >}} ms to {{< var c03.g8.ar_ms >}} ms, a factor of {{< var c03.time_growth >}}. This is the property that makes large groups of GPUs practical at all: the cost of agreeing on a sum depends on the size of the tensor and only weakly on the number of GPUs that contribute to it.
 
-The measured line runs above the predicted one, by {{< var c03.g2.gap_ms >}} ms on 2 GPUs, {{< var c03.g4.gap_ms >}} ms on 4 and {{< var c03.g8.gap_ms >}} ms on 8. The prediction counts only the time to push the bytes through the links at the speed of a plain copy. A real all-reduce also has to add the numbers as they pass, so the simple formula is an estimate from below.
+The measured line runs above the predicted one, by {{< var c03.g2.gap_ms >}} ms on 2 GPUs, {{< var c03.g4.gap_ms >}} ms on 4 and {{< var c03.g8.gap_ms >}} ms on 8. The prediction counts only the time to push the bytes through the links at the speed of a plain copy, in one direction, with nothing else going on. A real all-reduce sends and receives on every GPU at once and has to add the numbers as they pass. Which of these accounts for the gap was not measured here. The safe way to use the simple formula is as an estimate from below.
 
 This gives a rule of thumb that is worth carrying through the rest of the book. On a machine like this one, an all-reduce of a large tensor costs about as much time as two copies of that tensor between a pair of GPUs, and an all-gather or a reduce-scatter about as much as one. Take the model of @sec-memory, whose gradients occupy {{< var model.gradients_gb >}} GB. @sec-cluster worked out that sending those gradients to a neighbour once takes about {{< var a100.grad_send_ms >}} ms. At the rate measured here, an all-reduce of them across 8 GPUs takes about {{< var c03.grad_ms >}} ms. That is the communication bill for one step of the simplest kind of distributed training, the data parallelism of @sec-data, and whether it is large or small depends, as always, on how long the rest of the step takes.
 
-On the {{< var spark.name >}} there is nothing to measure. A collective needs a group, and a machine with one GPU does not have one, so each of this chapter's scripts says so and stops.
+On the {{< var spark.name >}} there is nothing to measure. A collective needs a group, and a machine with one GPU does not have one, so each of this chapter's scripts says so in one line and ends without an error.
 
 {{< include _generated/out_c03_spark.html >}}
 

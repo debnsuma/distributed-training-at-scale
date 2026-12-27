@@ -162,7 +162,15 @@ def two_lines(label, xlabels, first, second, ylabel, xlabel, fmt="{:.1f}") -> Fi
         for i, v in enumerate(values):
             px = 66 + 30 + i * (600 - 24 - 66 - 60) / (len(values) - 1)
             py = 264 - (264 - 34) * v / ymax
-            f.text(px, py - 9 if v >= other[i] else py + 18, fmt.format(v), "f-tick", "middle")
+            if k == 1 and fmt.format(v) == fmt.format(other[i]):
+                continue  # the two points coincide: one label is enough
+            if v >= other[i]:
+                f.text(px, py - 11, fmt.format(v), "f-tick", "middle")
+            else:  # below the lower line, nudged to the side on which that line is higher
+                slope = values[-1] - values[0]
+                dx = 0 if abs(slope) < 0.05 * ymax else 10 if slope > 0 else -10
+                down = 24 if py + 24 < 256 else 18  # stay clear of the axis underneath
+                f.text(px + dx, py + down, fmt.format(v), "f-tick", "middle")
     return f
 
 
@@ -197,7 +205,7 @@ def figures(result) -> dict:
         "c09_naive": timetable_figure(
             tables["naive"]["rows"], "One microbatch at a time: one GPU works, the others wait",
             cw=20,
-            note=f"{t['microbatches']} microbatches take {tables['naive']['ticks']} ticks. "
+            note=f"{t['microbatches']} batches take {tables['naive']['ticks']} ticks. "
                  f"In every column exactly one of the {G} GPUs is working."),
         "c09_bubble": timetable_figure(
             tables["fill-drain"]["rows"], "Fill and drain: the idle cells are the bubble",

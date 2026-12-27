@@ -268,10 +268,11 @@ def block_flow() -> Fig:
              ("Gate, up by columns", "own slice, activation", ""),
              ("Down by rows, add", "terms summed", "fwd")]
     bw, bh, gap, x = 186, 50, 20, 40
-    f = Fig(392, 56 + len(steps) * (bh + gap), "One transformer block under tensor parallelism")
-    c1, c2 = x + bw + 8, x + bw + 84
-    f.text(c1 + 36, 16, "forward", "f-lbl small", "middle")
-    f.text(c2 + 36, 16, "backward", "f-lbl small", "middle")
+    cw = 86  # wide enough for the words "all-reduce" with air on both sides
+    c1, c2 = x + bw + 12, x + bw + 12 + cw + 10
+    f = Fig(c2 + cw + 12, 56 + len(steps) * (bh + gap), "One transformer block under tensor parallelism")
+    f.text(c1 + cw / 2, 16, "forward", "f-lbl small", "middle")
+    f.text(c2 + cw / 2, 16, "backward", "f-lbl small", "middle")
     for i, (title, sub, where) in enumerate(steps):
         y = 30 + i * (bh + gap)
         with f.step(i + 1):
@@ -281,10 +282,10 @@ def block_flow() -> Fig:
             f.wire([(x + bw / 2, y + bh), (x + bw / 2, y + bh + gap - 1)])
         for col, key in ((c1, "fwd"), (c2, "bwd")):
             if where == key:
-                f.rect(col, y + 10, 72, 30, "f-chip hot")
-                f.text(col + 36, y + 30, "all-reduce", "f-lbl small", "middle")
+                f.rect(col, y + 10, cw, 30, "f-chip hot")
+                f.text(col + cw / 2, y + 30, "all-reduce", "f-lbl small", "middle")
             else:
-                f.rect(col, y + 10, 72, 30, "f-chip ghost")
+                f.rect(col, y + 10, cw, 30, "f-chip ghost")
     f.text(x - 30, 44 + len(steps) * (bh + gap), "Marigold: the step uses the network in that pass.",
            "f-lbl small mute")
     return f
@@ -319,21 +320,26 @@ def figures(result) -> dict:
             end_labels=False), 310, 62, [
                 (f"measured: {peak[-1]:.1f} GB on {DEGREES[-1]} GPUs", "a"),
                 (f"if everything were cut: {peak[0] / DEGREES[-1]:.1f} GB", "b")]),
-        "c06_speedup": charts.line_chart(
+        "c06_speedup": legend(charts.line_chart(
             "How many times faster a training step is than on one GPU", labels,
             [("32-bit", speed["fp32"], "a"), ("16-bit", speed["bf16"], "b")],
-            "times faster than one GPU", "GPUs the model is cut across", unit="times", fmt="{:.1f}"),
+            "times faster than one GPU", "GPUs the model is cut across", unit="times", fmt="{:.1f}",
+            end_labels=False), 96, 62, [
+                (f"32-bit: {speed['fp32'][-1]:.1f} times on {DEGREES[-1]} GPUs", "a"),
+                (f"16-bit: {speed['bf16'][-1]:.1f} times on {DEGREES[-1]} GPUs", "b")]),
         "c06_share": charts.line_chart(
             "Share of a training step spent inside all-reduce", labels,
             [("32-bit", share["fp32"], "a"), ("16-bit", share["bf16"], "b")],
             "% of the step inside all-reduce", "GPUs the model is cut across", unit="%", fmt="{:.0f}"),
-        "c06_allreduce": charts.line_chart(
+        "c06_allreduce": legend(charts.line_chart(
             "Tensor size divided by the time of one all-reduce",
             [f"{r['mb']:,} MB" for r in cost[2]["rows"]],
             [("2 GPUs", [r["gb_per_s"] for r in cost[2]["rows"]], "a"),
              ("8 GPUs", [r["gb_per_s"] for r in cost[8]["rows"]], "b")],
             "GB of tensor per second", "size of the tensor being all-reduced", unit="GB/s",
-            fmt="{:.0f}"),
+            fmt="{:.0f}", end_labels=False), 392, 224, [
+                (f"2 GPUs, up to {max(r['gb_per_s'] for r in cost[2]['rows']):.0f} GB/s", "a"),
+                (f"8 GPUs, up to {max(r['gb_per_s'] for r in cost[8]['rows']):.0f} GB/s", "b")]),
     }
 
 
@@ -355,9 +361,11 @@ LISTINGS = {
                  ("def column_split", "for x_slice, W_slice in slices]")),
     "c06_edges": ("code/06-tensor-parallelism/tensor_parallel.py",
                   ("class ShareInput", "SumOutputs.apply(part)")),
-    "c06_loss": ("code/06-tensor-parallelism/tensor_parallel.py", "cross_entropy_split"),
+    "c06_loss": ("code/06-tensor-parallelism/tensor_parallel.py", "cross_entropy_cut"),
+    "c06_lookup": ("code/06-tensor-parallelism/tensor_parallel.py", "Model.look_up"),
     "c06_init": ("code/06-tensor-parallelism/tensor_parallel.py", "Block.__init__"),
-    "c06_all_reduce": ("code/06-tensor-parallelism/tensor_parallel.py", "all_reduce"),
+    "c06_all_reduce": ("code/06-tensor-parallelism/tensor_parallel.py",
+                       ("def all_reduce(part", "return total")),
 }
 
 _TORCHRUN = "uv run torchrun --nproc_per_node={} code/06-tensor-parallelism/{}.py"
@@ -368,6 +376,9 @@ OUTPUTS = {
     "c06_scaling_g8": ("a100", CH, "03_scaling_g8", None, _TORCHRUN.format(8, "03_scaling")),
     "c06_allreduce_g8": ("a100", CH, "04_allreduce_cost_g8", None,
                          _TORCHRUN.format(8, "04_allreduce_cost")),
+    "c06_ends_g8": ("a100", CH, "05_cut_the_ends_g8", None,
+                    _TORCHRUN.format(8, "05_cut_the_ends")),
+    "c06_one_share": ("a100", CH, "06_one_share"),
 }
 
 
@@ -451,4 +462,65 @@ def variables(result) -> dict:
             "act_vs_copy": f"{link / rows[32]['gb_per_s']:.1f}",
         }
     v["eth_ratio"] = f"{link / 12.5:.0f}"
+    # Both ends cut as well, against the ends kept whole, measured in the same run.
+    for g in (2, 4, 8):
+        e = result("a100", CH, f"05_cut_the_ends_g{g}")
+        whole, cut = e["whole"], e["cut"]
+        entry = {
+            "params_whole": f"{whole['parameters_per_gpu'] / 1e9:.2f}",
+            "params_cut": f"{cut['parameters_per_gpu'] / 1e9:.2f}",
+            "params_cut_pct": f"{100 * cut['parameters_per_gpu'] / one['parameters']:.1f}",
+            "small_pct": f"{100 * e['small_share']:.0f}",
+            "loss_gap": f"{1e6 * e['loss_gap']:.1f}", "gradient_gap": f"{1e6 * e['gradient_gap']:.1f}",
+            "worst_millionths": f"{1e6 * max(e['loss_gap'], e['gradient_gap']):.1f}",
+            "calls_whole": whole["fp32"]["calls"], "calls_cut": cut["fp32"]["calls"],
+            "calls_extra": cut["fp32"]["calls"] - whole["fp32"]["calls"],
+        }
+        for p, tag in (("fp32", ""), ("bf16", "16")):
+            a, b = whole[p], cut[p]
+            entry |= {
+                f"held_whole{tag}": f"{a['held'] / GB:.2f}", f"held_cut{tag}": f"{b['held'] / GB:.2f}",
+                f"peak_whole{tag}": f"{a['peak'] / GB:.1f}", f"peak_cut{tag}": f"{b['peak'] / GB:.1f}",
+                f"peak_saved{tag}": f"{(a['peak'] - b['peak']) / GB:.1f}",
+                f"step_whole{tag}": f"{a['step_ms']:,.0f}", f"step_cut{tag}": f"{b['step_ms']:,.0f}",
+                f"step_saved{tag}": f"{a['step_ms'] - b['step_ms']:,.0f}",
+                f"step_saved_pct{tag}": f"{100 * (1 - b['step_ms'] / a['step_ms']):.0f}",
+                f"speedup_cut{tag}": f"{one[p]['step_ms'] / b['step_ms']:.1f}",
+                f"speedup_whole{tag}": f"{one[p]['step_ms'] / a['step_ms']:.1f}",
+                f"peak_cut_factor{tag}": f"{one[p]['peak'] / b['peak']:.1f}",
+                f"held_cut_factor{tag}": f"{one[p]['held'] / b['held']:.1f}",
+                f"ar_ms_cut{tag}": f"{b['allreduce_ms']:.0f}",
+                f"compute_cut_factor{tag}":
+                    f"{one[p]['step_ms'] / (b['step_ms'] - b['allreduce_ms']):.1f}",
+            }
+        v[f"ends{g}"] = entry
+    # One GPU's share of the work, run alone. Its time fits a + b / G: a part that does not
+    # divide and a part that does. Two of the timings give a and b, the others test the fit.
+    for machine in ("a100", "spark"):
+        rows = {r["gpus"]: r for r in result(machine, CH, "06_one_share")["rows"]}
+        top = max(rows)
+        entry = {}
+        for p, tag in (("fp32", ""), ("bf16", "16")):
+            t = {g: rows[g]["whole"][p] for g in rows}
+            c = {g: rows[g]["cut"][p] for g in rows if g > 1}
+            fixed = (top * t[top] - t[1]) / (top - 1)
+            fixed_cut = (top / 2 * c[top] - c[2]) / (top / 2 - 1)
+            fit = max(abs(fixed + (t[1] - fixed) / g - t[g]) / t[g] for g in rows)
+            fit_cut = max(abs(fixed_cut + (c[2] - fixed_cut) * 2 / g - c[g]) / c[g] for g in c)
+            entry |= {
+                f"alone{tag}": f"{t[1]:,.0f}", f"share{tag}": f"{t[top]:.0f}",
+                f"share_cut{tag}": f"{c[top]:.0f}", f"ideal{tag}": f"{t[1] / top:.0f}",
+                f"share_times_ideal{tag}": f"{t[top] / (t[1] / top):.1f}",
+                f"fixed{tag}": f"{fixed:.0f}", f"fixed_cut{tag}": f"{fixed_cut:.0f}",
+                f"fit_pct{tag}": f"{100 * max(fit, fit_cut):.0f}",
+                f"divides{tag}": f"{(t[1] - fixed) / top:.0f}",
+                f"saved_by_ends{tag}": f"{t[top] - c[top]:.0f}",
+            }
+            if machine == "a100":  # a real step on all the GPUs, against the share alone
+                real = runs[top][p]
+                talk = round(real["step_ms"]) - round(t[top])  # as the text subtracts them
+                entry |= {f"talk{tag}": f"{talk}",
+                          f"talk_pct{tag}": f"{100 * talk / real['step_ms']:.0f}"}
+        v["share" if machine == "a100" else "share_spark"] = entry
+    v["scores_gb"] = f"{one['batch'] * one['tokens'] * (one['embedding'] // one['width']) * 4 / GB:.2f}"
     return {"c06": v}

@@ -142,12 +142,12 @@ BACKWARD_CAPTIONS = [
     "the checkpoint are released.")]
 
 
-# Accumulation, one frame per micro-batch ---------------------------------------------------
+# Accumulation, one frame per microbatch ---------------------------------------------------
 
 def accumulate_frame(k: int) -> Fig:
-    """Frame k: 0 before anything, 1 to 4 after that micro-batch, 5 after the optimizer step."""
+    """Frame k: 0 before anything, 1 to 4 after that microbatch, 5 after the optimizer step."""
     n, per = 4, 2
-    f = Fig(720, 300, "Gradient accumulation over four micro-batches")
+    f = Fig(720, 300, "Gradient accumulation over four microbatches")
     x0, y0, row = 24, 60, 22
     f.text(x0, 30, "one batch of 8 sequences", "f-lbl small mute")
     for i in range(n * per):
@@ -173,7 +173,7 @@ def accumulate_frame(k: int) -> Fig:
         f.rect(xg + i * 44, y0, 44, 44, "f-cell cached" if i < filled else "f-cell")
         outline(f, xg + i * 44, y0, 44, 44)
         f.text(xg + i * 44 + 22, y0 + 27, "1/4" if i < filled else "", "f-tick strong", "middle")
-    f.text(xg, y0 + 64, f"sum so far: {filled} of {n} micro-batches", "f-lbl small")
+    f.text(xg, y0 + 64, f"sum so far: {filled} of {n} microbatches", "f-lbl small")
     f.rect(xg, y0 + 96, 176, 44, "f-box dark" if k == n + 1 else "f-box soft")
     f.text(xg + 88, y0 + 123, "optimizer step", "f-lbl inv" if k == n + 1 else "f-lbl mute",
            "middle")
@@ -184,10 +184,10 @@ def accumulate_frame(k: int) -> Fig:
 
 ACCUMULATE_CAPTIONS = [
     "A batch of 8 sequences is wanted, but only 2 fit in memory at a time.",
-    "Micro-batch 1 goes forward and backward. Its gradient, divided by 4, is left in place.",
-    "Micro-batch 2: its activations reuse the same memory. Its gradient is added to the first.",
-    "Micro-batch 3: the weights have not changed, so the gradients can simply be added.",
-    "Micro-batch 4: the sum is now the gradient of the mean loss over all 8 sequences.",
+    "Microbatch 1 goes forward and backward. Its gradient, divided by 4, is left in place.",
+    "Microbatch 2: its activations reuse the same memory. Its gradient is added to the first.",
+    "Microbatch 3: the weights have not changed, so the gradients can simply be added.",
+    "Microbatch 4: the sum is now the gradient of the mean loss over all 8 sequences.",
     "The optimizer steps once and the gradients are cleared, exactly as after one large batch.",
 ]
 
@@ -280,10 +280,10 @@ def figures(result) -> dict:
                                 "tokens", "tokens per sequence", "tokens",
                                 sweep["memory"] / GB),
         "c11_micro": charts.bar_chart(
-            "Peak memory against the size of a micro-batch",
+            "Peak memory against the size of a microbatch",
             [f"{r['pieces']} * {r['micro']}" for r in acc["rows"]],
             [r["peak"] / GB for r in acc["rows"]], "GB at the highest point",
-            "micro-batches * sequences in each", fmt="{:.1f}"),
+            "microbatches * sequences in each", fmt="{:.1f}"),
     }
 
 
@@ -392,7 +392,9 @@ def variables(result) -> dict:
                                        / span, 2)
     v["depth"]["recompute_per_layer"] = gb(
         (depth[-1]["recompute"]["peak"] - depth[0]["recompute"]["peak"]) / span, 2)
-    v["depth"]["state_per_layer"] = gb(16 * (4 * 2048 * 2048 + 3 * 2048 * 5504 + 2 * 2048), 2)
+    per_layer = 4 * 2048 * 2048 + 3 * 2048 * 5504 + 2 * 2048  # parameters of one block
+    v["depth"]["state_per_layer"] = gb(16 * per_layer, 2)
+    v["depth"]["layer_millions"] = f"{per_layer / 1e6:.0f}"
     if sweep["length"][-1]["plain"] is not None:
         raise SystemExit("chapter 11: the plain step at the longest sequence fitted in memory; "
                          "the text says it does not. Raise the last entry of LENGTHS.")
@@ -446,5 +448,6 @@ def variables(result) -> dict:
         "bf16_untrained": f"{100 * srow['bf16']['untrained']:.0f}",
         "bf16_error": f"{100 * srow['bf16']['error']:.1f}",
         "tokens": f"{scaling['tokens']:,}", "vocab": f"{scaling['vocab']:,}",
+        "scores_millions": f"{scaling['tokens'] * scaling['vocab'] / 1e6:.0f}",
     }
     return {"c11": v}

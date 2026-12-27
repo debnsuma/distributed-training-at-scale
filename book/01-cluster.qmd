@@ -23,7 +23,7 @@ Start by asking the machine what it contains. The first script queries the drive
 
 {{< include _generated/out_inventory.html >}}
 
-There are {{< var a100.gpus >}} GPUs, each with 80 GB of memory. The table at the bottom of the output is the interesting part. It has a row and a column for every GPU, and each cell names the kind of link between that pair. Here every cell says the same thing, `{{< var a100.link >}}`.
+There are {{< var a100.gpus >}} GPUs. Each is sold as an 80 GB card, and the script reports {{< var a100.memory_gb >}} GB of it as usable. The next line says that two things this book relies on are present: NCCL, the library that PyTorch uses to move tensors between GPUs, and bf16, the 16-bit number format that @sec-cluster-compute measures. The table at the bottom of the output is the interesting part. It has a row and a column for every GPU, and each cell names the kind of link between that pair. Here every cell says the same thing, `{{< var a100.link >}}`.
 
 ::: {#fig-cluster-map}
 {{< include _generated/fig_cluster_map.html >}}
@@ -33,11 +33,11 @@ The {{< var a100.name >}}. Every pair of GPUs has a direct link, drawn as the ma
 
 There are two kinds of connection in this picture, and the gap between them is the single most important fact about the machine.
 
-**A direct link between two GPUs.** On this machine it is NVLink, a connection built for exactly this job. The code `{{< var a100.link >}}` means twelve NVLink lanes bonded into one link. Data goes from the memory of one GPU straight into the memory of another without passing through anything else.
+**A direct link between two GPUs.** On this machine it is NVLink, a connection built for exactly this job. The code `{{< var a100.link >}}` means twelve NVLink connections used together as one link. Data goes from the memory of one GPU into the memory of another without ever passing through the host.
 
 **The path to the host.** Each GPU is also attached to the rest of the computer, the processor and main memory, which together are called the **host**. That attachment is PCIe, the general-purpose connection that every expansion card in a computer uses. When two GPUs have no direct link between them, their data has to take this path: out of one GPU, into the host, and back out to the other.
 
-Not every machine is wired as generously as this one. In many servers, direct links exist only between some pairs, and the rest must go through the host. A machine with a single GPU has no links between GPUs at all. That is why the script prints the link for every pair instead of assuming they are all the same: on a less uniform machine, which GPUs are asked to talk to each other becomes a design decision.
+Not every machine is wired as generously as this one. In many servers, direct links exist only between some pairs, and the rest must go through the host. A machine with a single GPU has no links between GPUs at all. That is why the script prints the link for every pair instead of assuming they are all the same: on a less uniform machine, which GPUs are asked to talk to each other becomes a design decision. And when a job outgrows one machine, a third kind of link appears, the network between machines, which is slower again. That case has its own chapter, @sec-many-machines.
 
 | | {{< var a100.name >}} | {{< var spark.name >}} |
 |---|---|---|
@@ -49,7 +49,7 @@ Not every machine is wired as generously as this one. In many servers, direct li
 
 The names of the links tell us what was installed. They do not tell us how fast data really moves, and a specification sheet only says what a link was designed for. The honest way to find out is to send some data and time it.
 
-The measurement is simple to describe. Put a block of bytes at each end of the link. Copy from one end to the other several times. Divide the number of bytes by the number of seconds. The function that does this is seven lines long, and two of those lines are there to avoid mistakes that would make the result meaningless.
+The measurement is simple to describe. Put a block of bytes at each end of the link. Copy from one end to the other several times. Divide the number of bytes by the number of seconds. The function that does this is eight lines long, and half of them are there to avoid two mistakes that would make the result meaningless.
 
 ::: {#fig-timed-copy .column-page-right}
 {{< include _generated/panel_timed_copy.html >}}
@@ -59,7 +59,7 @@ Timing a copy between two devices. Steps 3 and 5 are the ones that are easy to g
 
 **Warm up first.** The first time two devices exchange data, a number of things are set up behind the scenes that later copies simply reuse. If those first copies were timed, the result would mostly measure the setup. So step 2 performs a few copies and ignores how long they took.
 
-**Wait before reading the clock.** This is the mistake nearly everyone makes once. When a program asks a GPU to do something, the call returns as soon as the request has been *queued*. The GPU gets to it a moment later, while the program has already moved on. A clock read right after the copy would therefore show that it took almost no time, and the bandwidth would appear to be impossibly high. The `now()` calls in step 3 guard against this. The function waits for every GPU to finish all pending work before it reads the clock, once before the copies and once after.
+**Wait before reading the clock.** This is the mistake nearly everyone makes once. When a program asks a GPU to do something, the call returns as soon as the request has been *queued*. The GPU gets to it a moment later, while the program has already moved on. A clock read right after the copy would therefore show that it took almost no time, and the bandwidth would appear to be impossibly high. The `now()` calls in steps 3 and 5 guard against this. `now()` waits for every GPU to finish all pending work before it reads the clock, and it is called once before the copies and once after.
 
 {{< include _generated/code_timer.html >}}
 
@@ -100,7 +100,7 @@ For contrast, here is the same script on the {{< var spark.name >}}.
 
 It is a different kind of machine. It has one GPU, so there are no links between GPUs to measure, and the script says so. And its GPU does not have memory of its own: the GPU and the processor share one pool. A copy "from the host to the GPU" on this machine is a copy from one part of the same memory to another, which is why both directions report the same speed.
 
-## How fast one GPU computes
+## How fast one GPU computes {#sec-cluster-compute}
 
 The second number is the compute rate. To measure it we need a job whose amount of arithmetic is known exactly, and matrix multiplication is the natural choice, because it is also what a neural network spends nearly all of its time doing.
 
@@ -108,7 +108,7 @@ Multiplying two matrices of size N by N produces $N * N$ results, and each one i
 
 $$\text{operations} = 2 * N * N * N$$
 
-The script multiplies two matrices with N = 8,192, which is about 1.1 trillion operations each time, and reports the rate in **TFLOP per second**: trillions of floating-point operations each second. It does this twice, with numbers stored in two different formats.
+The script multiplies two matrices with N = {{< var a100.matrix_n >}}, which is about {{< var a100.matrix_ops >}} trillion operations each time, and reports the rate in **TFLOP per second**: trillions of floating-point operations each second. It does this twice, with numbers stored in two different formats.
 
 {{< include _generated/out_compute.html >}}
 
@@ -118,9 +118,9 @@ The script multiplies two matrices with N = 8,192, which is about 1.1 trillion o
 The same multiplication in two number formats on one GPU of the {{< var a100.name >}}.
 :::
 
-The two formats are worth a moment. **fp32** stores each number in 32 bits, which is 4 bytes. **bf16** stores it in 16 bits, 2 bytes, with less precision. One might expect half the bits to give perhaps twice the speed. The measured difference is about {{< var a100.bf16_gain >}} times.
+The two formats are worth a moment. **fp32** stores each number in 32 bits, which is 4 bytes. **bf16** stores it in 16 bits, 2 bytes, with less precision. One might expect half the bits to give perhaps twice the speed. The measured difference on the {{< var a100.name >}} is about {{< var a100.bf16_gain >}} times.
 
-The size of the numbers is not the main reason. These GPUs contain hardware built specifically for matrix multiplication, and 16-bit numbers run on it. By default, PyTorch keeps 32-bit multiplication in full precision, which does not use that hardware. So switching formats does more than shrink the data: it moves the work onto a different and far faster part of the chip. This is why large models are trained in 16-bit arithmetic wherever it is safe to do so.
+The size of the numbers is not the main reason. These GPUs contain hardware built specifically for matrix multiplication, and 16-bit numbers run on it. By default, PyTorch keeps 32-bit multiplication in full precision, which does not use that hardware. So switching formats does more than shrink the data: it moves the work onto a different and far faster part of the chip. This is why large models are trained in 16-bit arithmetic wherever it is safe to do so. The size of the gain belongs to the chip: on the {{< var spark.name >}} the same switch is worth about {{< var spark.bf16_gain >}} times.
 
 | Number format | {{< var a100.name >}} | {{< var spark.name >}} |
 |---|---:|---:|
@@ -174,7 +174,7 @@ Only if nothing has to be exchanged, and something always does. The eight GPUs m
 ## What to remember
 
 - Two numbers describe a machine for distributed training: the compute rate of a GPU and the bandwidth between GPUs.
-- Direct links between GPUs are an order of magnitude faster than the path through the host, so GPUs should talk to each other and not through main memory.
-- 16-bit arithmetic is many times faster than 32-bit on these GPUs, because it runs on hardware built for matrix multiplication.
+- On this machine the direct links between GPUs are about {{< var a100.vs_host >}} times faster than the path through the host, so GPUs should talk to each other and not through main memory.
+- 16-bit arithmetic is several times faster than 32-bit on these GPUs, because it runs on hardware built for matrix multiplication.
 - The ratio of compute rate to bandwidth says how much computing a gigabyte of communication costs. Whether a method pays off depends on that ratio and on how long a step takes.
 - Communication is free only when it overlaps with useful computing.

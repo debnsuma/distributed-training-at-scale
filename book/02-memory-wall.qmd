@@ -41,6 +41,8 @@ There is no need to build a model to know [P]{.dP}. It follows from the model's 
 - [L]{.dL} **layers**, all the same shape. Each has four matrices of size [D]{.dD} by [D]{.dD} for attention, the part where tokens exchange information, and three matrices of size [D]{.dD} by $F$ for the feed-forward part, where $F$ is the width of that part.
 - A few small **scaling vectors** of [D]{.dD} numbers: two in each layer and one at the very end.
 
+The last step of the model, which turns its final vector back into a score for every token of the vocabulary, adds nothing to the count: it reuses the embedding table, read in the other direction.
+
 Adding those up:
 
 $$\dP = \dV * \dD + \dL * (4 * \dD * \dD + 3 * \dD * F + 2 * \dD) + \dD$$
@@ -49,9 +51,9 @@ The code is the same sum, written out one term to a line:
 
 {{< include _generated/code_count_parameters.html >}}
 
-With [V]{.dV} = {{< var model.vocab >}}, [D]{.dD} = {{< var model.width >}}, [L]{.dL} = {{< var model.layers >}} and $F$ = {{< var model.mlp >}}, the formula gives {{< var model.parameters >}} parameters, which is {{< var model.billions >}} billion. Notice where they are. The embedding accounts for about 66 million. Each layer accounts for about 51 million, and there are {{< var model.layers >}} of them. Nearly all of a large model is in its layers, and within a layer, most of it is in the feed-forward matrices.
+With [V]{.dV} = {{< var model.vocab >}}, [D]{.dD} = {{< var model.width >}}, [L]{.dL} = {{< var model.layers >}} and $F$ = {{< var model.mlp >}}, the formula gives {{< var model.parameters >}} parameters, which is {{< var model.billions >}} billion. Notice where they are. The embedding accounts for about {{< var model.embedding_m >}} million. Each layer accounts for about {{< var model.layer_m >}} million, and there are {{< var model.layers >}} of them. Nearly all of a large model is in its layers, and within a layer about {{< var model.ff_share >}} percent is in the feed-forward matrices.
 
-A formula like this is easy to get subtly wrong, so the script that measures memory later in the chapter builds the real model, counts its parameters directly, and refuses to continue if the two counts differ by even one.
+A formula like this is easy to get subtly wrong, so the script of this chapter that measures memory builds the real model, counts its parameters directly, and refuses to continue if the two counts differ by even one.
 
 ## Sixteen bytes for every parameter
 
@@ -68,6 +70,8 @@ What training holds for each parameter with 32-bit numbers and the Adam optimize
 $$\text{training memory, before activations} = 16 * \dP \text{ bytes}$$
 
 Sixteen bytes for every parameter, of which the weight itself is only four. This is the first half of the surprise from the start of the chapter: before a single example has been shown to the model, training needs four times the memory of the weights.
+
+The sixteen belongs to Adam and to its close relative AdamW, which keeps the same two averages. An optimizer that keeps less costs less: plain gradient descent keeps nothing, which leaves 8 bytes for every parameter, and gradient descent with momentum keeps one average, which makes 12. Large language models are trained with Adam or AdamW almost without exception, so sixteen is the number this book carries forward.
 
 The first script of the chapter does this arithmetic. It needs no GPU.
 
@@ -101,7 +105,7 @@ This output repays slow reading, because the whole story of the chapter is in th
 - **After the optimizer step: {{< var step.s1_optimizer >}} GB.** Memory jumps again, by twice the size of the weights. This is Adam running for the first time and creating its two running averages.
 - **After clearing gradients: {{< var step.s1_clearing >}} GB.** The gradients are gone. Weights and optimizer state remain.
 
-That last number is worth dwelling on. From this moment until the end of training, memory never drops below it. The weights and the optimizer state together form a permanent floor, three times the size of the weights. This is also why step 2 looks different from step 1: its forward pass starts from that higher floor and climbs to {{< var step.s2_forward >}} GB. Steps 2 and 3 are identical to each other, and every later step would be too. Step 1 is the odd one, and a job that survives its first step can still run out of memory on its second.
+That last number is worth dwelling on. From this moment until the end of training, memory never drops below it. The weights and the optimizer state together form a permanent floor, {{< var step.floor_times >}} times the size of the weights. This is also why step 2 looks different from step 1: its forward pass starts from that higher floor and climbs to {{< var step.s2_forward >}} GB. Steps 2 and 3 are identical to each other, and every later step would be too. Step 1 is the odd one, and a job that survives its first step can still run out of memory on its second.
 
 The bottom of the output compares each term with the arithmetic. Subtracting one line from another isolates them:
 
@@ -112,7 +116,7 @@ The bottom of the output compares each term with the arithmetic. Subtracting one
 | Optimizer state | {{< var step.optimizer >}} GB | {{< var step.optimizer_formula >}} GB |
 | Activations | {{< var step.activations >}} GB | depends on the batch |
 
-The sixteen bytes hold up. Gradients and optimizer state match to the last digit shown. The weights come out 66 MB above the arithmetic, and the reason is pleasingly mundane. The GPU's memory allocator hands out large tensors in whole blocks, so each of the model's 66 feed-forward matrices, which is 43 MB, was given a 44 MB block. Sixty-six matrices, one spare megabyte each.
+The sixteen bytes hold up. Gradients and optimizer state match to the last digit shown. The weights come out {{< var step.weights_spare_mb >}} MB above the arithmetic, and the reason is pleasingly mundane. PyTorch's memory allocator hands out large tensors in whole blocks of 2 MB, so each of the model's {{< var step.ff_matrices >}} feed-forward matrices, which is {{< var step.ff_matrix_mb >}} MB, was given a {{< var step.ff_block_mb >}} MB block: {{< var step.ff_spare_mb >}} MB to spare on each of {{< var step.ff_matrices >}} matrices. Every other tensor in the model happens to fill its blocks exactly.
 
 ::: {#fig-memory-bar}
 {{< include _generated/fig_memory_bar.html >}}
@@ -122,13 +126,15 @@ The four terms to scale. Three are fixed by the model. One is set by the batch.
 
 @fig-memory-bar puts the four terms side by side, to scale. For this model and this batch, the activations are nearly as large as the other three combined. That is the second half of the surprise.
 
-**Where is the highest point?** Ask most people when a training step uses the most memory and they will say at the end of the forward pass, when every activation has been stored. The measurement says otherwise. The highest reading in the whole run is {{< var step.peak >}} GB, and it occurs during the {{< var step.peak_phase >}} pass, about a gigabyte above the level at the end of the forward pass.
+**Where is the highest point?** Ask most people when a training step uses the most memory and they will say at the end of the forward pass, when every activation has been stored. The measurement says otherwise. The highest reading in the whole run is {{< var step.peak >}} GB, and it occurs during the {{< var step.peak_phase >}} pass, {{< var step.peak_over_forward >}} GB above the level at the end of the forward pass.
 
-The reason is a brief overlap. When the backward pass begins, it starts creating gradients for the last layers straight away, while the activations of all the earlier layers are still waiting to be used. For a moment the GPU holds all four terms at once: weights, optimizer state, every activation, and the first gradients. That moment, {{< var step.times_weights >}} times the size of the weights in this run, is what has to fit. A model does not need to fit on a GPU on average. It needs to fit at its worst instant.
+The reason is a brief overlap. The backward pass needs working room of its own. It starts at the output, with the gradient of the loss with respect to the scores the model produced, and it creates that before it has released a single activation. The scores of this batch occupy {{< var step.scores_gb >}} GB, and the overshoot is {{< var step.peak_over_scores >}} times that, which points to two tensors of that size being alive together at the first instant of the backward pass. For that moment the GPU holds all four terms at once: weights, optimizer state, every activation, and the first gradients. That moment, {{< var step.times_weights >}} times the size of the weights in this run, is what has to fit. A model does not need to fit on a GPU on average. It needs to fit at its worst instant.
+
+**What the GPU looks like from outside.** One caution before trusting a monitoring tool with these numbers. When a tensor is freed, PyTorch does not hand its memory back to the GPU. It keeps the block and gives it to the next tensor that fits, because asking the GPU for fresh memory is slow. So a tool that looks at the GPU from outside, such as `nvidia-smi`, does not see the rise and fall traced above. It sees everything PyTorch has kept, which stays close to the highest point ever reached. The last line of the output shows the difference: when the run ends, the tensors hold {{< var step.end_held >}} GB and PyTorch is keeping {{< var step.reserved >}} GB. A GPU that looks full from outside may therefore have plenty of room inside, and the figure to plan with is still the peak.
 
 ## The term that settings can change
 
-Three of the four terms are fixed the moment the model is chosen. No setting makes them smaller. The activations are different, because they depend on how much data goes through the model in one step: how many sequences are in the batch, and how long each one is.
+Three of the four terms are fixed the moment the model and its optimizer are chosen. Nothing about the batch makes them smaller. The activations are different, because they depend on how much data goes through the model in one step: how many sequences are in the batch, and how long each one is.
 
 The last script measures how much a forward pass adds as the sequences get longer. It does so twice: once with ordinary 32-bit numbers, and once with **mixed precision**, a widely used setting in which the model's arithmetic is done in 16-bit numbers. Since a 16-bit number is half the size, the usual expectation is that mixed precision halves the memory.
 
@@ -140,13 +146,15 @@ The last script measures how much a forward pass adds as the sequences get longe
 Memory added by one forward pass for a batch of {{< var step.batch >}} sequences, measured on the {{< var a100.name >}}.
 :::
 
-Start with the 32-bit figures, which behave exactly as one would hope. Every time the sequences double in length, the memory doubles. Activations are in proportion to the number of tokens in the batch, and that makes the batch the one real lever on memory. When a job runs out of memory, shortening the sequences or shrinking the batch is what brings it back, because nothing else can give.
+Start with the 32-bit figures, which behave exactly as one would hope. Every time the sequences double in length, the memory doubles. Activations are in proportion to the number of tokens in the batch. The run of the previous section held {{< var step.activations >}} GB of them for {{< var step.batch_tokens >}} tokens, which is about {{< var step.per_token_mb >}} MB for every token, and the same rate fits every line here. That makes the batch the one real lever on memory. When a job runs out of memory, shortening the sequences or shrinking the batch is what brings it back, because nothing else can give.
 
 That lever is not free, which is why it is not simply set to its minimum. A larger batch lets each step learn from more examples, so training needs fewer steps to make the same progress. A smaller batch saves memory and pays for it in time. This tension between memory and speed comes back again and again in distributed training.
 
-Now the 16-bit figures, which hold a real surprise. At 256 tokens, mixed precision uses *more* memory than 32-bit, by a full gigabyte. At 512 tokens the two are level. Only for longer sequences does mixed precision come out ahead, and then its lead keeps growing.
+Now the 16-bit figures, which hold a real surprise. At {{< var a100.act.shortest >}} tokens, mixed precision uses *more* memory than 32-bit, by {{< var a100.act.shortest_extra >}} GB. At 512 tokens the two are level. Only for longer sequences does mixed precision come out ahead, and then its lead keeps growing, to {{< var a100.act.longest_saved >}} GB at {{< var a100.act.longest >}} tokens. Even there it is nowhere near half.
 
-What is going on? In PyTorch, mixed precision does not convert the model to 16 bits. The weights stay in 32 bits, because the optimizer needs that precision to apply very small updates. Instead, each layer makes a 16-bit *copy* of its weights at the moment it runs, and those copies have to be kept until the backward pass has used them. So mixed precision does two things at once. It halves the activations, and it adds a temporary 16-bit copy of the whole model, about 2 bytes for every parameter. With short sequences there are few activations to halve, so the extra copy is the larger effect. With long sequences the saving wins.
+What is going on? In PyTorch, mixed precision does not convert the model to 16 bits. The weights stay in 32 bits, because the optimizer needs that precision to apply very small updates. Instead, each layer makes a 16-bit *copy* of its weights at the moment it runs, and those copies have to be kept until the backward pass has used them. So mixed precision does two things at once. It shrinks the activations, and it adds a temporary 16-bit copy of the whole model, 2 bytes for every parameter, which is {{< var model.copy16_gb >}} GB here.
+
+Both effects can be read off the measurements. The 16-bit figures lie on a straight line, and a straight line has two numbers: what each extra token costs, and what is left when the tokens are taken away. What is left is {{< var a100.act.fixed16 >}} GB, the size of the 16-bit copy. Each extra token costs {{< var a100.act.per_token_share >}} percent of what it costs in 32 bits, not 50, because not every activation becomes 16-bit. In this model the vector that is handed from layer to layer starts as a 32-bit embedding, and adding a 16-bit result to a 32-bit number gives a 32-bit number, so that vector stays in 32 bits all the way up. PyTorch also keeps a few operations in 32 bits on purpose, where 16 bits would lose too much accuracy. With short sequences there are few activations to shrink, so the extra copy is the larger effect. With long sequences the saving wins.
 
 Two lessons come out of this small table. The first is specific: mixed precision is used at least as much for its *speed*, which @sec-cluster measured, as for its memory, and it does nothing at all for the sixteen bytes per parameter. Weights, gradients and optimizer state are 32-bit throughout. The second is general: a claim such as "this setting halves memory" describes a tendency, and whether it holds for a particular job is something to measure, not assume.
 
@@ -171,7 +179,7 @@ Look at the 8 billion row, because that is the model from the opening of this ch
 
 The larger rows are not close calls. The state of a 70 billion parameter model needs thirteen such GPUs. For 405 billion it is seventy-five, and each of those figures still leaves no room for a batch.
 
-This is the **memory wall**. It is not the kind of shortage that next year's GPU fixes, because for years models have grown much faster than the memory of a GPU. The only way past it is to stop asking one GPU to hold everything, and to spread the model's state, or its activations, or both, over several GPUs.
+This is the **memory wall**. It is not the kind of shortage that next year's GPU fixes, because for years models have grown much faster than the memory of a GPU. The only way past it is to stop asking one GPU to hold everything, and to spread the model's state, or its activations, or both, over several GPUs. Spreading the state is the subject of @sec-zero. Spreading the activations is what @sec-data does with the batch and @sec-tensor with the layers themselves, and @sec-recompute shows how to hold fewer activations in the first place by paying in time instead.
 
 Every way of doing that has the same form. It saves memory on each GPU, and it pays for the saving by sending data between GPUs. @sec-cluster measured what that communication costs on this machine. This chapter has measured what the memory is spent on. Between them they are the two sides of every trade-off in distributed training.
 
@@ -188,17 +196,18 @@ Adam creates its two running averages the first time it runs. Until then the GPU
 :::
 
 ::: {.callout-note collapse="true" title="A job runs out of memory. Which of the four terms can a setting reduce?"}
-The activations, by using a smaller batch or shorter sequences. The other three are fixed by the number of parameters.
+The activations, by using a smaller batch or shorter sequences. The other three are fixed by the number of parameters and the choice of optimizer.
 :::
 
 ::: {.callout-note collapse="true" title="Find the flaw: mixed precision halves the memory needed for training."}
-It halves the activations only, and it adds a 16-bit copy of the weights while a step runs. The weights, gradients and optimizer state stay in 32 bits. With short sequences it can even use more memory than before.
+It shrinks the activations only, in this chapter's run by less than half, and it adds a 16-bit copy of the weights while a step runs. The weights, gradients and optimizer state stay in 32 bits. With short sequences it can even use more memory than before.
 :::
 
 ## What to remember
 
 - Training holds four things: weights, gradients, optimizer state and activations.
-- With 32-bit numbers and Adam, the first three cost 16 bytes for every parameter, four times the weights. No setting changes that.
+- With 32-bit numbers and Adam, the first three cost 16 bytes for every parameter, four times the weights. No setting of the batch changes that.
 - The activations depend on the batch, and are the only term a setting can shrink. A smaller batch saves memory and costs training time.
 - Memory is highest at the start of the backward pass, when all the activations and the first gradients are held together. That instant is what has to fit.
+- Mixed precision shrinks the activations and adds a 16-bit copy of the weights. Whether it saves memory depends on the batch, so measure it.
 - Models outgrew single GPUs long ago, which is why training is distributed at all: each method saves memory and pays for it in communication.

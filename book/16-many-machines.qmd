@@ -91,7 +91,9 @@ For rank {{< var c16.r5.rank >}} that is {{< var c16.r5.node >}} * {{< var c16.p
 
 Eight processes are running. Each knows its own rank and the master address, and nothing else: not where the others are, not how to reach them. The step that fixes this is called **rendezvous**, a meeting at an agreed place.
 
-The agreed place is the master address and port. The launcher of node 0 opens a small **store** there: a table of names and values that others can read and write over the network. The other launchers check in first, and then every process connects, writes down how it can be reached, and waits. When the number of entries equals the world size, everyone reads the list, and from then on the processes connect to each other directly.
+The agreed place is the master address and port. The launcher of node 0 opens a small **store** there: a table of names and values that others can read and write over the network. The other launchers check in first. Then each launcher starts its processes, and every process connects to the store and waits there for the rest. When all `WORLD_SIZE` of them have arrived, the store passes round what the communication library needs to connect the processes to one another, and from then on they talk directly.
+
+This account describes how the launcher and the library are built. It was not measured, with one exception: the waiting, which a single server shows very well and which is the subject of @sec-many-machines-missing.
 
 ::: {#fig-c16-rendezvous}
 {{< include _generated/anim_c16_rendezvous.html >}}
@@ -111,7 +113,7 @@ In the two runs above, joining the group took {{< var c16.one_seconds >}} second
 
 A server in a cluster usually has more than one network connection: an ordinary one for logging in and a fast one for training traffic. Left to itself the communication library may pick the slow one, which gives a job that works and is mysteriously slow, or an unsuitable one, which gives a job that stops. Settings in the environment, such as `NCCL_SOCKET_IFNAME` and `NCCL_IB_HCA`, name the interface to use.
 
-## When a node does not arrive
+## When a node does not arrive {#sec-many-machines-missing}
 
 The most common failure at start-up is also the least dramatic: nothing happens. To see it, the second script starts the launcher of node 0 of a two-node job and never starts node 1. The launcher of node 0 has no way to know. It was told there are two nodes, so it opens the store and waits for the other launcher to check in.
 
@@ -119,11 +121,13 @@ The most common failure at start-up is also the least dramatic: nothing happens.
 
 The script runs the launcher as a child program, so that it can time it and keep what it printed. The command is the one from `two_nodes.sh`, with one option added that shortens the launcher's patience to {{< var c16.gone.patience >}} seconds.
 
+This run is meant to fail. Its output ends with an error message from the launcher, a `DistStoreError`, and that message is the result of the experiment, not a fault in the script. Anyone who runs the whole chapter will see it go by and can ignore the alarm it seems to raise.
+
 {{< include _generated/out_c16_missing.html >}}
 
 The launcher waited {{< var c16.gone.waited >}} seconds and then stopped, and its last line says exactly what was wrong: one of two had joined. That line came at the end of {{< var c16.gone.error_lines >}} lines of error. With a start-up failure the useful sentence is almost always the last one.
 
-The training script printed {{< var c16.gone.script_lines >}} lines. It was never started. The launchers meet first, and only when all of them are present does any of them start a process. No GPU was touched, and nothing in the training code could have caught or reported the problem.
+The training script printed {{< var c16.gone.script_lines >}} lines. That alone proves little, because the script prints only after it has joined the group. The error message settles it. The job was to have {{< var c16.gone.processes >}} processes, and the message counts to two: the *clients* the store was waiting for are the launchers, and one of two had arrived. The launchers meet first, and only when all of them are present does any of them start a process. So the script was never started, no GPU was touched, and nothing in the training code could have caught or reported the problem.
 
 The wait was short only because the script asked for that. Left alone, the launcher waits {{< var c16.gone.default >}} seconds, which is {{< var c16.gone.default_minutes >}} minutes. A job that sits silent for a quarter of an hour after starting, with every GPU idle, is very often this: a node that did not start, or one that was given a different address or port.
 
@@ -172,7 +176,7 @@ The top bar was measured on the {{< var a100.name >}}. The others are computed f
 
 The first two rows are what ordinary servers are connected with. The last three are the speeds of networks built for training clusters. Even the fastest of them is {{< var c16.slower.n400 >}} times slower than the wiring inside this server, and the common 100 Gb/s is {{< var c16.slower.n100 >}} times slower. Servers built for training often carry several network cards to narrow the gap, one for every GPU or pair of GPUs. The figures here are for one.
 
-Speed is not the only difference. With ordinary networking, data is copied from the GPU into host memory, handed to the operating system, and copied again on its way to the network card, with the same in reverse on the other side. Training clusters avoid this with network cards that read and write memory directly, GPU memory included, without the operating system in the path. That is the difference between a network that approaches its advertised speed and one that stays well below it.
+Speed is not the only difference. With ordinary networking, data is copied from the GPU into host memory, handed to the operating system, and copied again on its way to the network card, with the same in reverse on the other side. Training clusters avoid this with network cards that read and write memory directly, GPU memory included, without the operating system in the path. The technique is called remote direct memory access, **RDMA**, and InfiniBand and RoCE are the two kinds of network that offer it. That is the difference between a network that approaches its advertised speed and one that stays well below it.
 
 ### What one server can show of this
 
@@ -208,7 +212,7 @@ Put {{< var c16.gpus >}} GPUs in a ring across two servers and two of the eight 
 A ring over two servers. Six hops use the links inside a server and two use the network.
 :::
 
-Every hop of a ring carries the same number of bytes, and the ring cannot move faster than its slowest hop. So the time of the whole collective is set by the network, however fast the other six hops are. The arithmetic for each method is then one division: the bytes one GPU sends in a step, divided by the bandwidth of the slowest link it must cross. The function that counts the bytes is short.
+Every hop of a ring carries the same number of bytes, and the ring cannot move faster than its slowest hop. So the time of the whole collective is set by the network, however fast the other six hops are. A communication library is free to pick another pattern than a ring when servers are involved. The ring is used here because it is the pattern whose traffic @sec-collectives counted, and whatever the pattern, the data that changes servers has to pass through that same narrow link. The arithmetic for each method is then one division: the bytes one GPU sends in a step, divided by the bandwidth of the slowest link it must cross. The function that counts the bytes is short.
 
 {{< include _generated/code_c16_traffic.html >}}
 
@@ -295,14 +299,14 @@ Its bytes come in many separate messages, four in every layer, and the computing
 :::
 
 ::: {.callout-note collapse="true" title="Find the flaw: the master address should be on the fastest network, because all gradients pass through rank 0."}
-No gradient passes through the master address. It is used once, at start-up, so that the processes can exchange their own addresses. After that they talk to each other directly. The speed of training depends on which network the communication library uses between servers, not on where the meeting took place.
+No gradient passes through the master address. It is used once, at start-up, so that the processes can learn how to reach each other. After that they talk to each other directly. The speed of training depends on which network the communication library uses between servers, not on where the meeting took place.
 :::
 
 ## What to remember
 
 - A launcher starts processes on its own machine and gives each a rank, a local rank, the world size and a master address. A job on several servers needs one launcher on each, told the same node count and master address and a different node rank.
 - Rank = node * processes per node + local rank. The GPU is chosen by the local rank, because every server numbers its GPUs from zero.
-- Rendezvous is a meeting at the master address at which processes exchange addresses. It carries no training data, and it waits for every process, so one missing node looks like a silent hang.
+- Rendezvous is a meeting at the master address at which processes learn how to reach each other. It carries no training data, and it waits for every process, so one missing node looks like a silent hang.
 - A network between servers is tens of times slower than the links inside one: computed here as {{< var c16.slower.n100 >}} times for a 100 Gb/s network against the {{< var c16.inside >}} GB per second measured inside the server.
 - Methods that talk often and cannot overlap, such as tensor parallelism, belong inside a server. Data parallelism and pipeline parallelism are the ones to lay across the network.
 - A scheduler supplies what was written by hand here: the servers, the GPUs and the node numbers. A long job should save checkpoints and ask to be queued again before its time runs out.

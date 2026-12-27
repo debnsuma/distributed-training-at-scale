@@ -319,7 +319,7 @@ def figures(result) -> dict:
             [f"{g} GPUs" for g in split_counts],
             [100 * (1 - runs[g]["sequence"]["activations_gb"] / runs[g]["tensor"]["activations_gb"])
              for g in split_counts],
-            "per cent of the activations removed", "GPUs the model is split across"),
+            "% of the activations removed", "GPUs the model is split across"),
     }
 
 

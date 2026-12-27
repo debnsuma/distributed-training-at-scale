@@ -100,7 +100,7 @@ When a checkpoint is several files, one for each rank, the same idea applies to 
 
 ## How long a save takes
 
-A save is not free, and while it happens the GPUs do nothing. The second script measures it for four models of increasing size. For each, it times the three stages of a save separately, and then the two stages of a load.
+A save is not free, and while it happens the GPUs do nothing. The second script measures it for four models of increasing size. For each, it times the three stages of a save separately, and then the two stages of a load. It does this {{< var c13.save.repeats >}} times for every model and reports the save and the load in the middle, because a single timing of anything that touches a disk can be far from typical.
 
 {{< include _generated/code_c13_measure.html >}}
 
@@ -130,11 +130,15 @@ The stages of saving and loading the largest of the four checkpoints, {{< var c1
 
 @fig-c13-save-parts splits the largest save and the largest load into their stages. Of the {{< var c13.save.big_s >}} seconds of the save, {{< var c13.save.to_host >}} went on copying the state to host memory, {{< var c13.save.write >}} on writing the file, and {{< var c13.save.disk >}} on waiting for the disk. Three things are worth noticing.
 
-The slowest stage is {{< var c13.save.slowest >}}. In the write, one processor core turns the tensors into the bytes of a file and hands them to the operating system. The stage that actually involves the disk, the wait, is shorter. So the limit on this machine is less the disk than the single process feeding it, and @sec-checkpoints-writers puts that reading to the test.
+The slowest stage is {{< var c13.save.slowest >}}. In the write, one processor core turns the tensors into the bytes of a file and hands them to the operating system. The stage that actually involves the disk, the wait, is {{< var c13.save.disk >}} seconds. So the limit on this machine looks to be less the disk than the single process feeding it, and @sec-checkpoints-writers puts that reading to the test.
 
 The wait for the disk is the stage a careless save leaves out. A program that skipped it would announce the checkpoint {{< var c13.save.disk >}} seconds before the checkpoint existed.
 
 Loading is nearly all reading: {{< var c13.save.read >}} of its {{< var c13.save.big_load_s >}} seconds. Putting the state back on the GPU takes {{< var c13.save.to_gpu >}} seconds, a small part of the whole.
+
+The split is a property of the machine and not of checkpoints. On the {{< var spark.name >}} the same checkpoint took {{< var c13.save.spark_big_s >}} seconds to save, and its slowest stage was {{< var c13.save.spark_slowest >}}, at {{< var c13.save.spark_slowest_s >}} seconds. Which stage to attack is something to measure on the machine in question. The repeats earn their keep there too. {{< var c13.save.spark_saves >}}
+
+The split also shows how to shorten the pause. Only the first stage needs the model to stand still: once a copy of the state is in host memory, training could carry on while another thread writes that copy to the disk. On the {{< var a100.name >}} that would stop the GPUs for {{< var c13.save.to_host >}} seconds in place of {{< var c13.save.big_s >}}, at the price of host memory for a second copy of the state. This chapter measures the stages and does not run the background writer.
 
 ## One writer or every rank {#sec-checkpoints-writers}
 
@@ -147,7 +151,7 @@ The methods that shard a model's state change the picture. With the optimizer st
 - **One writer.** Every rank sends its share to rank 0, which assembles the whole and writes one file. This gives one ordinary file, and it requires one GPU to hold, for a moment, everything that sharding was meant to keep off any single GPU.
 - **Every rank writes.** Each rank writes its own share to its own file, all at the same time. Nothing is sent between GPUs, and no rank holds more than its share.
 
-The third script holds {{< var c13.shards.gb >}} GB of state, split evenly over the ranks, and saves it both ways.
+The third script holds {{< var c13.shards.gb >}} GB of state, split evenly over the ranks, and saves it both ways, {{< var c13.shards.repeats >}} times each, reporting the save in the middle.
 
 {{< include _generated/code_c13_shards.html >}}
 
@@ -159,11 +163,13 @@ The third script holds {{< var c13.shards.gb >}} GB of state, split evenly over 
 Seconds to save {{< var c13.shards.gb >}} GB of state that is split over 1, 2, 4 and 8 ranks, with one writer and with every rank writing its own share.
 :::
 
-With one writer, the number of ranks makes little difference: {{< var c13.shards.one_g1 >}} seconds with one rank and {{< var c13.shards.one_g8 >}} with eight. The same bytes go through the same single process either way. The gathering, which is the only part that uses the links between GPUs, took {{< var c13.shards.gather_g8 >}} seconds with eight ranks, {{< var c13.shards.gather_pct >}}% of the total. For once communication is the cheap part.
+With one writer, the number of ranks makes little difference: {{< var c13.shards.one_g1 >}} seconds with one rank and {{< var c13.shards.one_g8 >}} with eight. The same bytes go through the same single process either way. The gathering, which is the only part that uses the links between GPUs, took {{< var c13.shards.gather_g8 >}} seconds with eight ranks, out of {{< var c13.shards.one_g8 >}}. For once communication is the cheap part.
 
-With every rank writing its own share, the time falls as ranks are added: {{< var c13.shards.many_g1 >}} seconds, then {{< var c13.shards.many_g2 >}}, {{< var c13.shards.many_g4 >}} and {{< var c13.shards.many_g8 >}}. With eight ranks it is {{< var c13.shards.gain_g8 >}} times faster than one writer. That fits the reading of the previous section, that a single writing process was the limit: here eight of them work at once. The gain stays short of eight because the writers still share one disk and one operating system.
+With every rank writing its own share, the time falls as ranks are added: {{< var c13.shards.many_g1 >}} seconds, then {{< var c13.shards.many_g2 >}}, {{< var c13.shards.many_g4 >}} and {{< var c13.shards.many_g8 >}}. With eight ranks it is {{< var c13.shards.gain_g8 >}} times faster than one writer. That fits the reading of the previous section, that a single writing process was the limit: here eight of them work at once. The gain stays short of eight, most likely because the writers still share one disk and one operating system. The script did not separate the two.
 
 Sharded writing has a price of its own. The checkpoint is now a set of files, usable only if every one of them is complete, which is what the folder with its `.tmp` name is for. And it is tied to the number of ranks that wrote it: a job restarted on a different number of GPUs has to read all the shards and divide the state again.
+
+Whichever way it is written, keep more than the newest checkpoint. A complete, correctly written file can still hold a run that had already gone wrong when it was saved, with a loss that has turned into not-a-number or weights damaged by a faulty GPU. The only way back from that is an older checkpoint, so a long run keeps the last few and deletes the rest.
 
 On a machine with a single GPU the same command has nothing to split, and says so:
 
@@ -175,25 +181,27 @@ Now the third question. Every checkpoint costs time, so saving too often wastes 
 
 Suppose a save takes 1 minute and the job fails, on average, once every 200 minutes. If it saves every 10 minutes, saving costs 1 minute in every 10, which is 10% of the run. A failure arrives on average half way between two saves, so it destroys about 5 minutes of work once per 200 minutes: 2.5%. Together 12.5%. Saving every 40 minutes costs 2.5% in saving and 10% in lost work, again 12.5%, for the opposite reason. At every 20 minutes the two costs are 5% and 5%, and the total of 10% is the lowest of the three. The best interval is where the two costs are equal.
 
-In general, write $C$ for the time one save takes, $M$ for the average time between failures of the job, and $T$ for the time spent training between two saves. The fraction of the run lost is
+In general, write $C$ for the time one save takes, $U$ for the average time the job stays up between two failures, and $T$ for the time spent training between two saves. The fraction of the run lost is
 
-$$\text{lost} = \frac{C}{T} + \frac{T}{2 * M}$$
+$$\text{lost} = \frac{C}{T} + \frac{T}{2 * U}$$
 
 and the two terms are equal, and their sum smallest, when
 
-$$T = \sqrt{2 * C * M}$$
+$$T = \sqrt{2 * C * U}$$
 
-In the example that is the square root of $2 * 1 * 200$, which is 20 minutes. The square root carries a practical lesson: if failures become four times as frequent, the best interval only halves.
+In the example that is the square root of $2 * 1 * 200$, which is 20 minutes. The square root carries a practical lesson: if failures become four times as frequent, the best interval only halves. The formula is an approximation that holds while a save is short beside the time between failures, which is the only case in which checkpointing is bearable at all.
 
-The remaining ingredient is $M$, and here the number of GPUs enters. If one GPU, together with everything it depends on, interrupts a job once in $M_1$ hours, then a job that needs [G]{.dG} of them all working is interrupted [G]{.dG} times as often:
+One cost is missing from it. After a failure the job is not training until it has been started again and has loaded its checkpoint. If that takes a time $R$, each failure costs $R$ more, and the fraction lost grows by $R / U$. The term does not contain $T$, so it makes every interval worse by the same amount and leaves the best one where it was.
 
-$$M = \frac{M_1}{\dG}$$
+The remaining ingredient is $U$, and here the number of GPUs enters. If one GPU, together with everything it depends on, interrupts a job once in $U_1$ hours, then a job that needs [G]{.dG} of them all working is interrupted [G]{.dG} times as often:
+
+$$U = \frac{U_1}{\dG}$$
 
 The fourth script does this arithmetic for jobs of four sizes. It needs no GPU. Its three inputs are constants at the top of the file, and they are assumptions, not measurements: a save of {{< var c13.often.save >}} seconds, {{< var c13.often.restart >}} minutes to get a failed job running again, and one interruption for every {{< var c13.often.gpu_hours >}} hours of each GPU, a little over two years. The failure rate of a real cluster has to come from that cluster's own records.
 
 {{< include _generated/out_c13_often.html >}}
 
-Read down the first table. On 8 GPUs the job is interrupted every {{< var c13.often.g8.between >}} hours, the best interval is {{< var c13.often.g8.interval >}} minutes, and the loss is {{< var c13.often.g8.waste >}}%, which nobody would notice. On 4,096 GPUs, with exactly the same hardware, an interruption comes every {{< var c13.often.g4096.between >}} hours, the job should checkpoint every {{< var c13.often.g4096.interval >}} minutes, and {{< var c13.often.g4096.waste >}}% of the run is lost even when it does everything right.
+Read down the first table. On 8 GPUs the job is interrupted every {{< var c13.often.g8.between >}} hours, the best interval is {{< var c13.often.g8.interval >}} minutes, and the loss is {{< var c13.often.g8.waste >}}%, which nobody would notice. On 4,096 GPUs, with exactly the same hardware, an interruption comes every {{< var c13.often.g4096.between >}} hours, the job should checkpoint every {{< var c13.often.g4096.interval >}} minutes, and {{< var c13.often.g4096.waste >}}% of the run is lost even when it does everything right. The time lost in this table includes the restart, the $R / U$ of the formula.
 
 A formula built on averages deserves a check, so the second half of the script plays a long job through thousands of random failures and measures the time it loses.
 
@@ -241,6 +249,8 @@ The last line is part of the test. A killed job can leave processes behind that 
 
 In production the "same command again" is issued by a supervisor, such as the scheduler of a cluster or `torchrun` with its `--max-restarts` option. That only helps if the program resumes by itself when started, which is why `train.py` was written that way.
 
+Not every interruption comes without warning. A scheduler that takes a machine back for a job of higher priority usually sends a signal first and waits a short while before it kills. A program can catch that signal and write one more checkpoint in the time it has been given, and then nothing is lost at all. The kill used here is the case with no warning, because a job that survives that survives the polite kind too.
+
 ## When one rank dies
 
 In that test the whole job was killed at once. More often a single process dies, because its GPU reported an error or it ran out of memory, and the others are left running. What they do next follows from how collectives work.
@@ -271,11 +281,11 @@ Every rank, {{< var c13.dead.watch >}} seconds after one of them was taken out, 
 
 **A rank is killed, and nothing is watching.** In the first experiment the ranks are started as bare processes. Five seconds after rank {{< var c13.dead.victim >}} was killed, it is dead and its last heartbeat says it was working alone on step {{< var c13.dead.step >}}. The other {{< var c13.dead.survivors >}} ranks are alive, and the last heartbeat of {{< var c13.dead.waiting >}} of them is the same: waiting in the all-reduce of step {{< var c13.dead.step >}}. No error has been printed by anyone. Seen from outside the job is running: its processes exist and hold their GPUs.
 
-What ends the wait is a **timeout**. When a process group is created it can be given a limit on how long any collective may take, and `worker.py` sets it to 15 seconds. When the limit passes, each waiting rank reports that an operation timed out, which is the line quoted at the end of the experiment, and then shuts itself down. Shutting down is not instant either: the first of the survivors was gone {{< var c13.dead.alone_first >}} seconds after the failure and the last after {{< var c13.dead.alone_s >}}, well beyond the limit itself. And the limit has to be set. Without that argument the library's default applies, which in the version used here is ten minutes.
+What ends the wait is a **timeout**. When a process group is created it can be given a limit on how long any collective may take, and `worker.py` sets it to 15 seconds. When the limit passes, each waiting rank reports that an operation timed out, which is the line quoted at the end of the experiment, and then shuts itself down. Shutting down is not instant either. The survivors' own log lines show the limit being noticed about {{< var c13.dead.noticed >}} seconds after the failure and each process starting to abort about a second later, yet the first of them was gone only after {{< var c13.dead.alone_first >}} seconds and the last after {{< var c13.dead.alone_s >}}. Where the extra time goes was not measured. The likely cause is the operating system, which on this server hands every aborting process to a crash-report tool before letting it go, and here had {{< var c13.dead.survivors >}} large processes aborting at once. And the limit has to be set. Without that argument the library's default applies, which in the version used here is ten minutes.
 
 **A rank is killed under torchrun.** `torchrun` is a supervisor: it starts the ranks and then watches them. The survivors are stuck exactly as before, but the supervisor sees from outside that one of its processes has died and stops all the others. In this run the other ranks were all gone {{< var c13.dead.sup_s >}} seconds after the failure, so by the time the script looks, five seconds on, every rank is dead. A dead rank becomes a dead job, quickly and visibly, and a dead job is something a scheduler can restart.
 
-**A rank is frozen under torchrun.** The third experiment shows the limit of that protection. Here the rank is not killed but stopped: the process still exists and simply makes no progress, which is how a rank looks when it is stuck reading data from a slow disk or waiting for memory. The supervisor sees nothing wrong, because no process has ended. Five seconds on, the picture is the same as in the first experiment, with a frozen rank in place of the dead one. Only the timeout rescues the job: a waiting rank gives up, that is a failure the supervisor can see, and it stops the rest at once. The first rank was gone after {{< var c13.dead.frozen_first >}} seconds and the last after {{< var c13.dead.frozen_s >}}, sooner than in the first experiment, because here nobody waits for the slowest rank to finish shutting down.
+**A rank is frozen under torchrun.** The third experiment shows the limit of that protection. Here the rank is not killed but stopped: the process still exists and simply makes no progress, which is how a rank looks when it is stuck reading data from a slow disk or waiting for memory. The supervisor sees nothing wrong, because no process has ended. Five seconds on, the picture is the same as in the first experiment, with a frozen rank in place of the dead one. Only the timeout rescues the job: a waiting rank gives up, that is a failure the supervisor can see, and it stops the rest at once. The first rank was gone after {{< var c13.dead.frozen_first >}} seconds and the last after {{< var c13.dead.frozen_s >}}. That is sooner than in the first experiment, because the supervisor ends the remaining ranks itself as soon as one has gone and does not wait for each to finish aborting.
 
 So a long job needs two separate defences. A supervisor turns a dead process into a dead job. A timeout turns a silent wait into a dead process. With neither, a single failure leaves a job that holds its GPUs and does nothing.
 
@@ -310,7 +320,7 @@ Each rank draws its dropout from its own random generator, seeded differently fr
 :::
 
 ::: {.callout-note collapse="true" title="A job is moved from 64 GPUs to 4,096 of the same kind. The time to save a checkpoint stays the same. How should the checkpoint interval change?"}
-Failures become 64 times as frequent, and the best interval is the square root of 2 * C * M, so it becomes 8 times shorter. The fraction of the run that is lost grows by the same factor of 8.
+Failures become 64 times as frequent, and the best interval is the square root of 2 * C * U, so it becomes 8 times shorter. The fraction of the run that is lost to saving and to repeated work grows by the same factor of 8, and the share lost to restarting grows by 64.
 :::
 
 ::: {.callout-note collapse="true" title="Find the flaw: one rank of our job crashed, so the job will stop with an error and the scheduler will restart it."}
@@ -322,6 +332,6 @@ Only the crashed rank stops. The others wait inside their next collective for a 
 - A checkpoint is the weights, the optimizer state, the step counter, the data position and the random generators. The first two are 12 bytes for every parameter. The others are tiny, and leaving out any one of them changes the run.
 - Demand bit-for-bit equality from a restart and test for it. A restart that is only "close" cannot be told apart from one with a bug.
 - Write a checkpoint under a temporary name, wait for the disk, then rename. A crash during a save must never cost the previous checkpoint.
-- The best time between checkpoints is the square root of 2 * C * M: twice the save time, times the mean time between failures. More GPUs mean more failures and shorter intervals.
+- The best time between checkpoints is the square root of 2 * C * U: twice the save time, times the average time between failures. More GPUs mean more failures and shorter intervals.
 - A dead or stuck rank does not crash a job. It leaves the others waiting inside a collective. Set a timeout, run under a supervisor, and give every rank a heartbeat.
 - In a hang, the rank to look at is the one that is *not* waiting in the collective.

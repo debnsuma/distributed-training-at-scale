@@ -198,21 +198,33 @@ Peak memory on one GPU, measured on the {{< var a100.name >}} with 32-bit number
 
 So tensor parallelism divides the matrices, their gradients, their optimizer state and the *inner* activations by [G]{.dG}, and leaves the activations between regions whole. Those can be cut too, by dividing the tokens among the GPUs wherever the features are not divided. That refinement is the sequence parallelism of @sec-sequence.
 
-## The two ends of the model
+## The two ends of the model {#sec-tensor-ends}
 
-The embedding table and the scores it produces are whole in this chapter's model, and the measurements show the price: {{< var c06.g8.embed_pct >}}% of each GPU's parameters on eight GPUs, and a tensor of [B]{.dB} * [S]{.dS} * [V]{.dV} scores on every GPU. Both can be cut with the same two cuts. The model here leaves them whole to keep the block in view, but the module contains both pieces and the tests check them.
+The embedding table and the scores it produces have been whole in every run so far, and the measurements show the price: {{< var c06.g8.embed_pct >}}% of each GPU's parameters on eight GPUs, and a tensor of [B]{.dB} * [S]{.dS} * [V]{.dV} scores on every GPU. Both can be cut with the same two cuts, and the model in this chapter's module does it when it is built with `cut_ends=True`.
 
 **The embedding, cut by rows.** The table has one row for each token of the vocabulary, so give each GPU [V]{.dV} / [G]{.dG} of the rows. Looking a token up is then a row cut in its simplest form. The one GPU that holds the token's row returns it, every other GPU returns zeros, and an all-reduce adds them. All the terms but one are zero, so the sum is the row.
 
-**The output layer, cut by columns.** The scores are the final activations multiplied by the same table turned on its side, which makes the vocabulary the output. Cutting it by columns gives each GPU the scores of its own [V]{.dV} / [G]{.dG} tokens, with no communication, exactly as in the first cut of this chapter.
+{{< include _generated/code_c06_lookup.html >}}
 
-**The loss, without gathering the scores.** It would be a waste to all-gather those slices, because the loss needs only three small things from them. The cross-entropy of one token is the logarithm of the sum of the exponentials of all its scores, minus the score of the correct token. Each GPU can add up the exponentials over its own slice, and an all-reduce adds the partial sums. The score of the correct token sits on exactly one GPU, and the others contribute zero. A third all-reduce, of each token's largest score, keeps the exponentials from overflowing.
+**The output layer, cut by columns.** The scores are the final activations multiplied by the same table turned on its side, which makes the vocabulary the output. Cutting it by columns gives each GPU the scores of its own [V]{.dV} / [G]{.dG} tokens with no communication going forward, exactly as in the first cut of this chapter. Its input is the entrance of a split region, so going back it costs one all-reduce, like the two inside every block.
+
+**The loss, without gathering the scores.** It would be a waste to all-gather those slices, because the loss needs only three small things from them. The cross-entropy of one token is the logarithm of the sum of the exponentials of all its scores, minus the score of the correct token. Each GPU can add up the exponentials over its own slice, and an all-reduce adds the partial sums. The score of the correct token sits on exactly one GPU, and the others contribute zero. A third all-reduce, which takes a maximum where the others take a sum, finds each token's largest score, and subtracting it keeps the exponentials from overflowing.
 
 {{< include _generated/code_c06_loss.html >}}
 
-Each of those all-reduces carries one number for each token, [B]{.dB} * [S]{.dS} numbers, where gathering the scores would have moved [V]{.dV} times as many. With both ends cut, the embedding's weights, gradients and optimizer state divide by [G]{.dG} like every other matrix, and so do the scores.
+Each of those three all-reduces carries one number for each token, [B]{.dB} * [S]{.dS} numbers, where gathering the scores would have moved [V]{.dV} times as many. The module also holds both pieces written on plain tensors, `embed_split` and `cross_entropy_split`, with a list standing in for the GPUs as in the first two cuts, and the tests check them against the ordinary lookup and the ordinary loss.
 
-## What a step costs
+Is it worth doing? The fifth script answers on real GPUs. It first builds a small model whole on one GPU and cut across all of them, both ends included, and compares the loss and every gradient. Then it trains the large model twice on the same GPUs, with the ends whole and with the ends cut.
+
+{{< include _generated/out_c06_ends_g8.html >}}
+
+The small model first. With both ends cut each GPU holds {{< var c06.ends8.small_pct >}}% of its parameters, where the model of the earlier check, with a whole table on every GPU, left each GPU far more than its share. The loss and the gradients agree with the whole model to within {{< var c06.ends8.worst_millionths >}} millionths, which is rounding again.
+
+Then the large model. Each GPU now holds {{< var c06.ends8.params_cut >}} billion parameters where it held {{< var c06.ends8.params_whole >}}, which is {{< var c06.ends8.params_cut_pct >}}% of the model, a true eighth but for the small vectors of the normalisations. What it holds between steps falls from {{< var c06.ends8.held_whole >}} GB to {{< var c06.ends8.held_cut >}} GB, {{< var c06.ends8.held_cut_factor >}} times less than one GPU held alone. The peak falls from {{< var c06.ends8.peak_whole >}} GB to {{< var c06.ends8.peak_cut >}} GB. The whole scores are {{< var c06.scores_gb >}} GB in 32-bit numbers, and a training step holds several tensors of that size at its peak: the scores, what the loss computes from them, and their gradient. All of them are now an eighth of the size. That is still only {{< var c06.ends8.peak_cut_factor >}} times below the single GPU: the whole tensors between the split regions of every block are untouched by this.
+
+The step has {{< var c06.ends8.calls_extra >}} more all-reduces than before, {{< var c06.ends8.calls_cut >}} in place of {{< var c06.ends8.calls_whole >}}: the lookup going forward, the output layer going back, and the three small ones of the loss. With 32-bit numbers it is nevertheless shorter, {{< var c06.ends8.step_cut >}} ms against {{< var c06.ends8.step_whole >}} ms, because every GPU was multiplying by the whole table and now multiplies by an eighth of it. With 16-bit arithmetic the same change is worth only {{< var c06.ends8.step_saved16 >}} ms in {{< var c06.ends8.step_whole16 >}}. @sec-tensor-cost measures why: in that setting cutting the ends removes only about {{< var c06.share.saved_by_ends16 >}} ms of work from each GPU, against {{< var c06.share.saved_by_ends >}} ms with 32-bit numbers, and the extra all-reduces take some of that back.
+
+## What a step costs {#sec-tensor-cost}
 
 The same runs timed every step, with 32-bit numbers and again with 16-bit mixed precision, the setting of @sec-memory, in which multiplications run on the fast part of the chip that @sec-cluster measured.
 
@@ -231,7 +243,7 @@ How many times faster one training step is than on a single GPU, for the same ba
 
 The batch is the same in every row, and on eight GPUs each one performs an eighth of every large multiplication. If nothing else were going on, the step would be eight times shorter.
 
-It is {{< var c06.g8.speedup >}} times shorter with 32-bit numbers and {{< var c06.g8.speedup16 >}} times shorter with 16-bit numbers. The line of the output labelled "inside all-reduce" explains much of the difference: on eight GPUs it reads {{< var c06.g8.ar_ms >}} ms with 32-bit numbers and {{< var c06.g8.ar_ms16 >}} ms with 16-bit.
+It is {{< var c06.g8.speedup >}} times shorter with 32-bit numbers and {{< var c06.g8.speedup16 >}} times shorter with 16-bit numbers. The line of the output labelled "inside all-reduce" explains part of the difference: on eight GPUs it reads {{< var c06.g8.ar_ms >}} ms with 32-bit numbers and {{< var c06.g8.ar_ms16 >}} ms with 16-bit.
 
 ::: {#fig-c06-share}
 {{< include _generated/fig_c06_share.html >}}
@@ -245,7 +257,19 @@ Two more things keep the step from shrinking eightfold.
 
 The first is that this communication cannot hide. Sending data costs nothing only if the GPU has something useful to do meanwhile, and here it has nothing. The all-reduce sits in the middle of the forward pass, and the very next operation needs the sum. Every GPU stops and waits, {{< var c06.calls_per_layer >}} times in every layer of every step.
 
-The second is the work that was never cut. Take away the all-reduce time and the rest of the step on eight GPUs is {{< var c06.g8.compute_cut >}} times shorter than on one with 32-bit numbers and {{< var c06.g8.compute_cut16 >}} times with 16-bit, not 8. The normalisations, the additions, the final scores and the loss all run in full on every GPU, however many GPUs there are. A fixed cost matters little beside a slow step and a great deal beside a fast one.
+The second is the work that was never cut, and it needs a measurement of its own, because a stopwatch placed round every all-reduce cannot see it. The last script of the chapter runs one GPU's share of the work alone, on a single GPU. It builds the model with 1 / [G]{.dG} of every matrix, exactly as one of [G]{.dG} GPUs holds it, and replaces the all-reduce by a plain copy, as if the other GPUs had handed in nothing. The numbers such a model computes are meaningless. Its shapes, and therefore its time, are those of one GPU in a real run.
+
+{{< include _generated/out_c06_one_share.html >}}
+
+Take the last two lines, an eighth of the model. With 32-bit numbers the lone share takes {{< var c06.share.share >}} ms, and the real step on eight GPUs took {{< var c06.g8.step >}} ms. The difference, about {{< var c06.share.talk >}} ms, is everything that involves the other seven GPUs: the transfers and the waiting. With 16-bit arithmetic the lone share takes {{< var c06.share.share16 >}} ms against {{< var c06.g8.step16 >}} ms for the real step, a difference of {{< var c06.share.talk16 >}} ms. That is less than the {{< var c06.g8.ar_ms16 >}} ms the stopwatch reported, and the two need not agree. The likely reason is the stopwatch itself. To time an all-reduce it makes the GPU finish all its queued work before and after, {{< var c06.g8.calls >}} times in a step, and an ordinary step never waits in that way. The subtraction disturbs nothing. By that measure communication is {{< var c06.share.talk_pct >}}% of the 32-bit step and {{< var c06.share.talk_pct16 >}}% of the 16-bit one: smaller than @fig-c06-share suggests, with the same lesson.
+
+Either way, communication is the smaller part of the shortfall. Had the work divided cleanly, an eighth of it would take {{< var c06.share.ideal >}} ms with 32-bit numbers and {{< var c06.share.ideal16 >}} ms with 16-bit. The lone share takes {{< var c06.share.share >}} ms and {{< var c06.share.share16 >}} ms, which is {{< var c06.share.share_times_ideal >}} and {{< var c06.share.share_times_ideal16 >}} times as long. The four lines for each setting show why. They fit, to within {{< var c06.share.fit_pct >}}%, a time made of two parts: one that halves each time the number of GPUs doubles, and one that does not move, about {{< var c06.share.fixed >}} ms with 32-bit numbers and {{< var c06.share.fixed16 >}} ms with 16-bit. The first part is the multiplications that were cut. The second is everything in a step whose size does not depend on [G]{.dG}.
+
+@sec-tensor-ends removed one piece of that fixed part, and the same output shows what the piece was worth: with the ends cut, the part that does not move comes to about {{< var c06.share.fixed_cut >}} ms with 32-bit numbers and {{< var c06.share.fixed_cut16 >}} ms with 16-bit. What remains is not timed piece by piece here. The probable bulk of it is the work on whole tensors that every GPU repeats in every block: two normalisations, two additions, the copy that each all-reduce makes, and their counterparts on the way back. None of that is a matrix multiplication, which would explain why it costs nearly the same in both settings. @sec-sequence shares exactly that work out among the GPUs and times it.
+
+A fixed cost matters little beside a slow step and a great deal beside a fast one. In the 16-bit run on eight GPUs the part that divides is down to about {{< var c06.share.divides16 >}} ms, well below the part that does not. That, more than the links, is why the 16-bit line in @fig-c06-speedup is so flat.
+
+This script needs one GPU only, so unlike the other measurements of this chapter it runs in full on the {{< var spark.name >}}. There the part that does not move comes to about {{< var c06.share_spark.fixed >}} ms with 32-bit numbers and {{< var c06.share_spark.fixed16 >}} ms with 16-bit, and an eighth of the work that divides to about {{< var c06.share_spark.divides >}} ms and {{< var c06.share_spark.divides16 >}} ms. On that machine the uncut work is the larger part of an eighth share in both settings.
 
 ## The price in bandwidth
 
@@ -253,9 +277,9 @@ How much data is all this? Each all-reduce carries one whole activation, [B]{.dB
 
 $$\text{numbers all-reduced in one step} = 4 * \dL * \dB * \dS * \dD$$
 
-For this model and batch, one activation in 32-bit numbers is {{< var c06.act_mb >}} MB, there are {{< var c06.g8.calls >}} all-reduces in a step, and together they come to {{< var c06.g8.sent >}} GB. Notice what is *not* in the formula: [G]{.dG}. Adding GPUs shrinks every GPU's share of the arithmetic and leaves the amount to be communicated where it was. That is why the lines in @fig-c06-share climb.
+For this model and batch, one activation in 32-bit numbers is {{< var c06.act_mb >}} MB, there are {{< var c06.g8.calls >}} all-reduces in a step, and together they come to {{< var c06.g8.sent >}} GB. (With 16-bit arithmetic the tensors summed on the way forward are half the size, and the total is {{< var c06.g8.sent16 >}} GB.) Notice what is *not* in the formula: [G]{.dG}. Adding GPUs shrinks every GPU's share of the arithmetic and leaves the amount to be communicated where it was. That is why the lines in @fig-c06-share climb.
 
-@sec-cluster measured the links of this machine at about {{< var a100.gpu_to_gpu >}} GB per second. At that rate, moving {{< var c06.g8.sent >}} GB once would take about {{< var c06.g8.floor_ms >}} ms. The step on eight GPUs spent {{< var c06.g8.ar_ms >}} ms inside all-reduce. To see why, the last script times an all-reduce alone, on tensors of different sizes.
+@sec-cluster measured the links of this machine at about {{< var a100.gpu_to_gpu >}} GB per second. At that rate, moving {{< var c06.g8.sent >}} GB once would take about {{< var c06.g8.floor_ms >}} ms. The step on eight GPUs spent {{< var c06.g8.ar_ms >}} ms inside all-reduce. To see why, the fourth script times an all-reduce alone, on tensors of different sizes.
 
 {{< include _generated/out_c06_allreduce_g8.html >}}
 
@@ -275,9 +299,9 @@ So the communication of tensor parallelism arrives as many medium-sized all-redu
 
 ## Why it stays inside one machine
 
-Everything in this chapter was measured over NVLink, the fastest connection a GPU has, and even so the all-reduces took {{< var c06.g8.ar_pct16 >}}% of a 16-bit step on eight GPUs. Now suppose the GPUs were joined by something slower.
+Everything in this chapter was measured over NVLink, the fastest connection a GPU has, and even so communication took between {{< var c06.share.talk_pct16 >}}% and {{< var c06.g8.ar_pct16 >}}% of a 16-bit step on eight GPUs, depending on how it is measured. Now suppose the GPUs were joined by something slower.
 
-@sec-cluster found the path through the host to be about {{< var c06.host_ratio >}} times slower than a direct link. If the all-reduces slowed in the same proportion, the {{< var c06.g8.ar_ms16 >}} ms would become roughly {{< var c06.g8.host_ms16 >}} ms, {{< var c06.g8.host_times_step16 >}} times as long as the entire step takes now. Between separate machines it is usually worse: a network link of 100 gigabits per second carries 12.5 GB per second at best, about {{< var c06.eth_ratio >}} times less than NVLink here. These are estimates by proportion, not measurements, but they need not be precise. The GPUs would spend nearly all their time waiting for each other.
+@sec-cluster found the path through the host to be about {{< var c06.host_ratio >}} times slower than a direct link. If the all-reduces slowed in the same proportion, the {{< var c06.g8.ar_ms16 >}} ms that the stopwatch found would become roughly {{< var c06.g8.host_ms16 >}} ms, {{< var c06.g8.host_times_step16 >}} times as long as the entire step takes now. Between separate machines it is usually worse: a network link of 100 gigabits per second carries 12.5 GB per second at best, about {{< var c06.eth_ratio >}} times less than NVLink here. These are estimates by proportion, not measurements, but they need not be precise. The GPUs would spend nearly all their time waiting for each other.
 
 Other methods survive slow links because they talk rarely, perhaps once in a step, and can often compute while the data travels. @sec-many-machines works out the bill for each of them. Tensor parallelism talks {{< var c06.calls_per_layer >}} times in every layer and waits each time. So it is used where the links are fastest: among the GPUs of a single machine. That also sets its limit. The degree of splitting is at most the number of GPUs in one machine, usually 8, and it must divide the number of attention heads.
 
@@ -300,7 +324,7 @@ At the entrance of each split region. Its input fanned out to every GPU on the w
 :::
 
 ::: {.callout-note collapse="true" title="Find the flaw: cutting a model across eight GPUs with tensor parallelism divides the memory each GPU needs by eight."}
-It divides the matrices, their gradients, their optimizer state and the activations inside the split regions by eight. The tensors between regions stay whole on every GPU, and so does the embedding table. In this chapter's run the peak fell by a factor of {{< var c06.g8.peak_cut >}}.
+It divides the matrices, their gradients, their optimizer state and the activations inside the split regions by eight. The tensors between regions stay whole on every GPU, and so do the embedding table and the scores unless the two ends are cut as well. In this chapter's run the peak fell by a factor of {{< var c06.g8.peak_cut >}}, and by {{< var c06.ends8.peak_cut_factor >}} with the ends cut.
 :::
 
 ## What to remember
@@ -309,5 +333,5 @@ It divides the matrices, their gradients, their optimizer state and the activati
 - A column cut needs the whole input, produces slices of the output and needs no communication. A row cut needs slices of the input, produces terms of a sum and ends in an all-reduce. Columns followed by rows costs one all-reduce for the pair.
 - A transformer block has two such pairs, attention cut along its heads and the feed-forward part: two all-reduces going forward and two going backward, each of one whole activation.
 - The amount communicated does not depend on the number of GPUs and cannot be overlapped with computing, so its share of the step grows as GPUs are added and as the arithmetic gets faster.
-- The matrices, their gradients and their optimizer state are divided by the number of GPUs. The peak falls less, because the activations between split regions and the embedding stay whole.
+- The matrices, their gradients and their optimizer state are divided by the number of GPUs, and so are the embedding table and the scores once the two ends are cut. The peak falls less, because the activations between split regions stay whole, and the work done on them does not get faster either.
 - Because it talks so often, tensor parallelism needs the fastest links and is kept among the GPUs of one machine.

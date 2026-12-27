@@ -305,7 +305,7 @@ PANELS = {
 LISTINGS = {
     "c13_snapshot": (f"{DIR}/01_what_to_save.py", "snapshot"),
     "c13_train": (f"{DIR}/01_what_to_save.py", "train"),
-    "c13_measure": (f"{DIR}/02_save_time.py", ("state = {", "path.unlink()")),
+    "c13_measure": (f"{DIR}/02_save_time.py", ("state = {", "optimizer.load_state_dict(loaded")),
     "c13_shards": (f"{DIR}/03_one_writer_or_shards.py", ("def one_writer", "waits for the slowest writer")),
     "c13_simulate": (f"{DIR}/04_how_often.py", "simulate"),
     "c13_resume": (f"{DIR}/train.py", ("found = checkpoint.latest()", "checkpoint.set_random_state(")),
@@ -339,6 +339,16 @@ def variables(result) -> dict:
     alone, sup, frozen = dead["rows"]
     waiting = sum(1 for c in alone["seen"] if c["condition"] == "alive"
                   and c["doing"].startswith("waiting"))
+    stages = lambda r: max((("the copy to host memory", r["to_host"]), ("the write", r["write"]),  # noqa: E731
+                            ("the wait for the disk", r["disk"])), key=lambda t: t[1])
+    sb = spark[-1]
+    spark_saves = (f"Its {len(sb['saves'])} saves of that checkpoint took "
+                   + ", ".join(f"{x:.1f}" for x in sb["saves"][:-1]) + f" and {sb['saves'][-1]:.1f} seconds")
+    if sb["saves"][0] == max(sb["saves"]) and sb["saves"][0] > 1.2 * sb["save"]:
+        spark_saves += (f", so a script that timed only the first would have reported a save "
+                        f"{sb['saves'][0] / sb['save']:.1f} times as slow as the one in the middle.")
+    else:
+        spark_saves += "."
     v = {
         "steps": parts["steps"], "stop": parts["stop"], "after": parts["steps"] - parts["stop"],
         "by_default": parts["by_default"], "when_asked": parts["when_asked"],
@@ -366,12 +376,15 @@ def variables(result) -> dict:
             "link_ratio": f"{bw['gpu_to_gpu'] / (big['bytes'] / GB / big['save']):.0f}",
             "b70_min": f"{70e9 * 12 / GB / (big['bytes'] / GB / big['save']) / 60:.0f}",
             "b70_gb": f"{70e9 * 12 / GB:,.0f}",
+            "repeats": result("a100", CH, "02_save_time")["repeats"],
             "spark_big_s": f"{spark[-1]['save']:.1f}",
             "spark_to_host": f"{spark[-1]['to_host']:.1f}",
+            "spark_slowest": stages(sb)[0], "spark_slowest_s": f"{stages(sb)[1]:.1f}",
+            "spark_saves": spark_saves,
             "spark_rate": f"{spark[-1]['bytes'] / GB / spark[-1]['save']:.2f}",
         },
         "shards": {
-            "gb": f"{shards[8]['bytes'] / GB:.0f}",
+            "gb": f"{shards[8]['bytes'] / GB:.0f}", "repeats": shards[8]["repeats"],
             **{f"one_g{g}": f"{shards[g]['one_writer']:.1f}" for g in COUNTS},
             **{f"many_g{g}": f"{shards[g]['shards']:.1f}" for g in COUNTS},
             "gather_g8": f"{shards[8]['gather']:.2f}", "write_g8": f"{shards[8]['write']:.1f}",
@@ -410,6 +423,8 @@ def variables(result) -> dict:
             "sup_s": f"{sup['ended']:.1f}", "frozen_first": f"{frozen['first']:.0f}",
             "frozen_s": f"{frozen['ended']:.0f}", "line": alone["line"], "left": dead["left"],
             "step": alone["seen"][0]["doing"].split()[-1],
+            # "Operation timed out after 15271 ms", as the survivors of the first experiment said it
+            "noticed": f"{int(alone['said'].split('after ')[1].split()[0]) / 1000:.0f}",
         },
     }
     return {"c13": v}
